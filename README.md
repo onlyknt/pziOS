@@ -11,7 +11,7 @@
   &nbsp;
   <img src="https://img.shields.io/badge/iOS-17%2B-blue?style=for-the-badge&labelColor=111111" alt="iOS 26 or later">
   &nbsp;
-  <a href="https://buymeacoffee.com/iknt"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black&labelColor=111111" alt="Buy Me a Coffee"></a>
+  <a href="https://buymeacoffee.com/iKNT"><img src="https://img.shields.io/badge/%F0%9F%93%96%20Buy%20me%20a%20book-FF5F5F?style=for-the-badge&labelColor=000000" alt="Buy me a book"></a>
 </p>
 
 pziOS runs Project Zomboid (Build 42) on an iPhone or iPad. It is a launcher
