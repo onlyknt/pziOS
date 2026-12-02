@@ -1,0 +1,278 @@
+Binary files mesa-26.2.5/src/compiler/__pycache__/builtin_types.cpython-313.pyc and mesa-26.2.5/src/compiler/__pycache__/builtin_types.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/compiler/nir/__pycache__/nir_algebraic.cpython-313.pyc and mesa-26.2.5/src/compiler/nir/__pycache__/nir_algebraic.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/compiler/nir/__pycache__/nir_intrinsics.cpython-313.pyc and mesa-26.2.5/src/compiler/nir/__pycache__/nir_intrinsics.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/compiler/nir/__pycache__/nir_opcodes.cpython-313.pyc and mesa-26.2.5/src/compiler/nir/__pycache__/nir_opcodes.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/gallium/drivers/zink/__pycache__/zink_extensions.cpython-313.pyc and mesa-26.2.5/src/gallium/drivers/zink/__pycache__/zink_extensions.cpython-313.pyc differ
+diff -ruN -x *.orig mesa-26.2.5/src/gallium/drivers/zink/zink_compiler.c mesa-26.2.5/src/gallium/drivers/zink/zink_compiler.c
+--- mesa-26.2.5/src/gallium/drivers/zink/zink_compiler.c	2026-10-14 11:12:24
++++ mesa-26.2.5/src/gallium/drivers/zink/zink_compiler.c	2026-10-21 00:09:36
+@@ -1,3 +1,4 @@
++#include <stdio.h>
+ /*
+  * Copyright 2018 Collabora Ltd.
+  *
+@@ -5851,6 +5852,21 @@
+    if (nir->xfb_info && nir->xfb_info->output_count && nir->info.outputs_written) {
+       boop_componenty_so_vars(nir);
+       update_so_info(zs, nir, nir->info.outputs_written, have_psiz);
++   }
++   if (nir->info.stage == MESA_SHADER_VERTEX) {
++      zs->vs_int_inputs = zs->vs_uint_inputs = 0;
++      nir_foreach_shader_in_variable(var, nir) {
++         enum glsl_base_type bt = glsl_get_base_type(glsl_without_array(var->type));
++         if ((bt != GLSL_TYPE_INT && bt != GLSL_TYPE_UINT) || var->data.location < VERT_ATTRIB_GENERIC0)
++            continue;
++         unsigned slots = glsl_count_vec4_slots(var->type, true, false);
++         for (unsigned k = 0; k < slots && var->data.driver_location + k < 32; k++) {
++            if (bt == GLSL_TYPE_INT) zs->vs_int_inputs |= BITFIELD_BIT(var->data.driver_location + k);
++            else zs->vs_uint_inputs |= BITFIELD_BIT(var->data.driver_location + k);
++         }
++      }
++      if ((zs->vs_int_inputs || zs->vs_uint_inputs) && getenv("ZOMIOS_ZINKLOG"))
++         fprintf(stderr, "[zink] vertex shader with integer inputs: int mask 0x%x uint mask 0x%x\n", zs->vs_int_inputs, zs->vs_uint_inputs);
+    }
+    zink_shader_serialize_blob(nir, &zs->blob);
+    memcpy(&zs->info, &nir->info, sizeof(nir->info));
+diff -ruN -x *.orig mesa-26.2.5/src/gallium/drivers/zink/zink_draw.cpp mesa-26.2.5/src/gallium/drivers/zink/zink_draw.cpp
+--- mesa-26.2.5/src/gallium/drivers/zink/zink_draw.cpp	2026-10-14 11:12:24
++++ mesa-26.2.5/src/gallium/drivers/zink/zink_draw.cpp	2026-10-21 00:09:36
+@@ -1,5 +1,7 @@
+ #include "zink_batch.h"
+ #include "zink_compiler.h"
++#include <stdio.h>
++#include <time.h>
+ #include "zink_context.h"
+ #include "zink_descriptors.h"
+ #include "zink_program.h"
+@@ -215,6 +217,28 @@
+    }
+ }
+ 
++static thread_local bool g_pipeline_failed;
++/* pziOS: with ZOMIOS_ZINKLOG=1, report the draw rate every 5 s (draw calls, indirect ones, draws inside multi-draws, pipeline binds). */
++static unsigned g_stat_draws, g_stat_indirect, g_stat_subdraws, g_stat_binds, g_stat_check;
++static double g_stat_last;
++static int g_stat_on = -1;
++static void
++pziOS_draw_stats(bool indirect, unsigned num_draws, bool vstate)
++{
++   if (g_stat_on < 0) { const char *e = getenv("ZOMIOS_ZINKLOG"); g_stat_on = e && atoi(e) > 0; }
++   if (!g_stat_on) return;
++   g_stat_draws++; if (indirect) g_stat_indirect++; g_stat_subdraws += num_draws;
++   if ((++g_stat_check & 255) == 0) {
++      struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); double now = ts.tv_sec + ts.tv_nsec / 1e9;
++      if (g_stat_last == 0) g_stat_last = now;
++      if (now - g_stat_last >= 5.0) {
++         fprintf(stderr, "[zink] draws: %u calls in %.1f s (%.0f/s), %u indirect, %u sub-draws\n", g_stat_draws, now - g_stat_last, g_stat_draws / (now - g_stat_last), g_stat_indirect, g_stat_subdraws);
++         g_stat_draws = g_stat_indirect = g_stat_subdraws = 0; g_stat_last = now;
++      }
++   }
++}
++
++
+ template <zink_dynamic_state DYNAMIC_STATE, bool BATCH_CHANGED>
+ static bool
+ update_gfx_pipeline(struct zink_context *ctx, struct zink_batch_state *bs, enum mesa_prim mode)
+@@ -233,7 +257,10 @@
+          pipeline = zink_get_gfx_pipeline<DYNAMIC_STATE, true, false>(ctx, ctx->curr_program, &ctx->gfx_pipeline_state, mode);
+       else
+          pipeline = zink_get_gfx_pipeline<DYNAMIC_STATE, false, false>(ctx, ctx->curr_program, &ctx->gfx_pipeline_state, mode);
+-      assert(pipeline);
++      if (!pipeline) {      /* pziOS: creation failed (logged by zink_pipeline.c); skip this draw rather than bind a null pipeline */
++         g_pipeline_failed = true;
++         return false;
++      }
+       pipeline_changed = prev_pipeline != pipeline || ctx->shobj_draw;
+       if (BATCH_CHANGED || pipeline_changed)
+          VKCTX(CmdBindPipeline)(bs->cmdbuf, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+@@ -509,6 +536,7 @@
+    MESA_TRACE_FUNC();
+    if (!dindirect && (!draws[0].count || !dinfo->instance_count))
+       return;
++   pziOS_draw_stats(dindirect != NULL, num_draws, partial_velem_mask != 0 || vstate != NULL);
+ 
+    struct zink_context *ctx = zink_context(pctx);
+    struct zink_screen *screen = zink_screen(pctx->screen);
+@@ -702,6 +730,11 @@
+    bool pipeline_changed = ctx->gfx_pipeline_state.dirty || rp_state != ctx->gfx_pipeline_state.rp_state || ctx->gfx_dirty || ctx->dirty_gfx_stages || prim_changed || vertex_input_changed || BATCH_CHANGED ?
+                            update_gfx_pipeline<DYNAMIC_STATE, BATCH_CHANGED>(ctx, bs, mode) :
+                            false;
++
++   if (g_pipeline_failed) {
++      g_pipeline_failed = false;
++      return;
++   }
+ 
+    emit_dynamic_state<DYNAMIC_STATE, BATCH_CHANGED>(ctx, pipeline_changed, ctx->vp_state.num_viewports, ctx->curr_program->base.uses_shobj);
+ 
+diff -ruN -x *.orig mesa-26.2.5/src/gallium/drivers/zink/zink_pipeline.c mesa-26.2.5/src/gallium/drivers/zink/zink_pipeline.c
+--- mesa-26.2.5/src/gallium/drivers/zink/zink_pipeline.c	2026-10-14 11:12:24
++++ mesa-26.2.5/src/gallium/drivers/zink/zink_pipeline.c	2026-10-21 00:09:36
+@@ -35,9 +35,60 @@
+ 
+ #include "util/u_debug.h"
+ #include "util/u_prim.h"
++#include "nir.h"
++#include <stdio.h>
++#include <time.h>
+ 
+ #define GFX_INPUT_MESH 32
+ 
++
++/* pziOS: Metal refuses a pipeline whose vertex attribute is a float format while the shader input is an int/uint ("Cannot convert attribute from
++ * MTLAttributeFormatFloat4 to int4"). GL leaves that mismatch undefined, so give the attribute the matching integer format instead of failing. */
++static VkFormat
++int_class_format(VkFormat f, bool is_signed)
++{
++   switch (f) {
++   case VK_FORMAT_R32_SFLOAT: return is_signed ? VK_FORMAT_R32_SINT : VK_FORMAT_R32_UINT;
++   case VK_FORMAT_R32G32_SFLOAT: return is_signed ? VK_FORMAT_R32G32_SINT : VK_FORMAT_R32G32_UINT;
++   case VK_FORMAT_R32G32B32_SFLOAT: return is_signed ? VK_FORMAT_R32G32B32_SINT : VK_FORMAT_R32G32B32_UINT;
++   case VK_FORMAT_R32G32B32A32_SFLOAT: return is_signed ? VK_FORMAT_R32G32B32A32_SINT : VK_FORMAT_R32G32B32A32_UINT;
++   case VK_FORMAT_R16G16_SFLOAT: case VK_FORMAT_R16G16_UNORM: return is_signed ? VK_FORMAT_R16G16_SINT : VK_FORMAT_R16G16_UINT;
++   case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R16G16B16A16_UNORM: return is_signed ? VK_FORMAT_R16G16B16A16_SINT : VK_FORMAT_R16G16B16A16_UINT;
++   case VK_FORMAT_R16G16_SNORM: return VK_FORMAT_R16G16_SINT;
++   case VK_FORMAT_R16G16B16A16_SNORM: return VK_FORMAT_R16G16B16A16_SINT;
++   case VK_FORMAT_R8G8B8A8_UNORM: return is_signed ? VK_FORMAT_R8G8B8A8_SINT : VK_FORMAT_R8G8B8A8_UINT;
++   case VK_FORMAT_R8G8B8A8_SNORM: return VK_FORMAT_R8G8B8A8_SINT;
++   default: return f;
++   }
++}
++
++static const VkVertexInputAttributeDescription *
++fix_int_attribs(struct zink_gfx_program *prog, struct zink_gfx_pipeline_state *state, VkVertexInputAttributeDescription *buf)
++{
++   const struct zink_shader *vs = prog->shaders[MESA_SHADER_VERTEX];
++   unsigned n = state->element_state->num_attribs;
++   if (!vs || !(vs->vs_int_inputs | vs->vs_uint_inputs) || !n || n > 32)
++      return state->element_state->attribs;
++   bool copied = false;
++   for (unsigned i = 0; i < n; i++) {
++      unsigned loc = state->element_state->attribs[i].location;
++      if (loc >= 32 || !((vs->vs_int_inputs | vs->vs_uint_inputs) & BITFIELD_BIT(loc)))
++         continue;
++      VkFormat nf = int_class_format(state->element_state->attribs[i].format, (vs->vs_int_inputs & BITFIELD_BIT(loc)) != 0);
++      if (nf == state->element_state->attribs[i].format)
++         continue;
++      if (!copied) {
++         memcpy(buf, state->element_state->attribs, n * sizeof(*buf));
++         copied = true;
++      }
++      static int logged;
++      if (logged++ < 12 && getenv("ZOMIOS_ZINKLOG"))
++         fprintf(stderr, "[zink] vertex attribute %u: format %d fed to an integer shader input, using format %d\n", loc, (int)state->element_state->attribs[i].format, (int)nf);
++      buf[i].format = nf;
++   }
++   return copied ? buf : state->element_state->attribs;
++}
++
+ VkPipeline
+ zink_create_gfx_pipeline(struct zink_screen *screen,
+                          struct zink_gfx_program *prog,
+@@ -49,6 +100,7 @@
+ {
+    struct zink_rasterizer_hw_state *hw_rast_state = (void*)&state->dyn_state3;
+    VkPipelineVertexInputStateCreateInfo vertex_input_state;
++   VkVertexInputAttributeDescription fixed_attribs[32];      /* must outlive the pipeline creation call below */
+    bool is_mesh = !prog->shaders[MESA_SHADER_VERTEX];
+    bool needs_vi = !screen->info.have_EXT_vertex_input_dynamic_state && !is_mesh;
+    if (needs_vi) {
+@@ -56,7 +108,7 @@
+       vertex_input_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+       vertex_input_state.pVertexBindingDescriptions = state->element_state->b.bindings;
+       vertex_input_state.vertexBindingDescriptionCount = state->element_state->num_bindings;
+-      vertex_input_state.pVertexAttributeDescriptions = state->element_state->attribs;
++      vertex_input_state.pVertexAttributeDescriptions = fix_int_attribs(prog, state, fixed_attribs);
+       vertex_input_state.vertexAttributeDescriptionCount = state->element_state->num_attribs;
+       if (!screen->info.have_EXT_extended_dynamic_state || !state->uses_dynamic_stride) {
+          for (int i = 0; i < state->element_state->num_bindings; ++i) {
+@@ -417,6 +469,7 @@
+    VkPipeline pipeline;
+    u_rwlock_wrlock(&prog->base.pipeline_cache_lock);
+    VkResult result;
++   struct timespec t_pipe0; clock_gettime(CLOCK_MONOTONIC, &t_pipe0);
+    VRAM_ALLOC_LOOP(result,
+       VKSCR(CreateGraphicsPipelines)(screen->dev, prog->base.pipeline_cache, 1, &pci, NULL, &pipeline),
+       u_rwlock_wrunlock(&prog->base.pipeline_cache_lock);
+@@ -425,6 +478,15 @@
+          return VK_NULL_HANDLE;
+       }
+    );
++
++   {  /* pziOS: how much time goes into creating pipelines (Metal compiles them on this call) */
++      static double sum_ms, last_s; static int count;
++      struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1);
++      double ms = (t1.tv_sec - t_pipe0.tv_sec) * 1e3 + (t1.tv_nsec - t_pipe0.tv_nsec) / 1e6, now = t1.tv_sec + t1.tv_nsec / 1e9;
++      static int on = -1; if (on < 0) { const char *e = getenv("ZOMIOS_ZINKLOG"); on = e && atoi(e) > 0; }
++      sum_ms += ms; count++;
++      if (on && now - last_s > 5.0) { fprintf(stderr, "[zink] pipelines: %d created in the last %.1f s, %.0f ms total (latest %.1f ms)\n", count, last_s ? now - last_s : 0.0, sum_ms, ms); last_s = now; sum_ms = 0; count = 0; }
++   }
+ 
+    return pipeline;
+ }
+diff -ruN -x *.orig mesa-26.2.5/src/gallium/drivers/zink/zink_screen.c mesa-26.2.5/src/gallium/drivers/zink/zink_screen.c
+--- mesa-26.2.5/src/gallium/drivers/zink/zink_screen.c	2026-10-14 11:12:24
++++ mesa-26.2.5/src/gallium/drivers/zink/zink_screen.c	2026-10-21 00:10:28
+@@ -1,3 +1,6 @@
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
+ /*
+  * Copyright 2018 Collabora Ltd.
+  *
+@@ -72,7 +75,11 @@
+ #include <unistd.h>
+ #if DETECT_OS_APPLE
+ /* See the vulkan-loader-rpath meson option for how to specify rpath at build time. */
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++#define VK_LIBNAME "@rpath/MoltenVK.framework/MoltenVK"
++#else
+ #define VK_LIBNAME "@rpath/libvulkan.1.dylib"
++#endif
+ #elif DETECT_OS_ANDROID
+ #define VK_LIBNAME "libvulkan.so"
+ #else
+@@ -3428,7 +3435,7 @@
+ 
+    u_trace_state_init();
+ 
+-   screen->loader_lib = util_dl_open(VK_LIBNAME);
++   screen->loader_lib = util_dl_open(getenv("ZINK_VK_LIB") ? getenv("ZINK_VK_LIB") : VK_LIBNAME);
+    if (!screen->loader_lib) {
+       if (!screen->driver_name_is_inferred)
+          mesa_loge("ZINK: failed to load "VK_LIBNAME);
+@@ -3518,7 +3525,7 @@
+       goto fail;
+    }
+ 
+-   if (!screen->info.rb2_feats.nullDescriptor) {
++   if (!screen->info.rb2_feats.nullDescriptor && !getenv("ZINK_NO_NULLDESC_OK")) {
+       mesa_loge("Zink requires the nullDescriptor feature of KHR/EXT robustness2.");
+       goto fail;
+    }
+diff -ruN -x *.orig mesa-26.2.5/src/gallium/drivers/zink/zink_types.h mesa-26.2.5/src/gallium/drivers/zink/zink_types.h
+--- mesa-26.2.5/src/gallium/drivers/zink/zink_types.h	2026-10-14 11:12:24
++++ mesa-26.2.5/src/gallium/drivers/zink/zink_types.h	2026-10-20 23:33:10
+@@ -817,6 +817,7 @@
+    uint64_t arrayed_inputs; //mask of locations using arrayed io
+    uint64_t arrayed_outputs; //mask of locations using arrayed io
+    uint64_t flat_flags;
++   uint32_t vs_int_inputs, vs_uint_inputs;   /* pziOS: vertex inputs (by SPIR-V location) declared int / uint, see fix_int_attribs */
+    bool bindless;
+    bool can_inline;
+    bool has_uniforms;
+Binary files mesa-26.2.5/src/mesa/glapi/glapi/gen/__pycache__/apiexec.cpython-313.pyc and mesa-26.2.5/src/mesa/glapi/glapi/gen/__pycache__/apiexec.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/mesa/glapi/glapi/gen/__pycache__/glX_XML.cpython-313.pyc and mesa-26.2.5/src/mesa/glapi/glapi/gen/__pycache__/glX_XML.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/mesa/glapi/glapi/gen/__pycache__/gl_XML.cpython-313.pyc and mesa-26.2.5/src/mesa/glapi/glapi/gen/__pycache__/gl_XML.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/mesa/glapi/glapi/gen/__pycache__/license.cpython-313.pyc and mesa-26.2.5/src/mesa/glapi/glapi/gen/__pycache__/license.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/mesa/glapi/glapi/gen/__pycache__/marshal_XML.cpython-313.pyc and mesa-26.2.5/src/mesa/glapi/glapi/gen/__pycache__/marshal_XML.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/mesa/glapi/glapi/gen/__pycache__/static_data.cpython-313.pyc and mesa-26.2.5/src/mesa/glapi/glapi/gen/__pycache__/static_data.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/mesa/glapi/glapi/gen/__pycache__/typeexpr.cpython-313.pyc and mesa-26.2.5/src/mesa/glapi/glapi/gen/__pycache__/typeexpr.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/mesa/glapi/new/__pycache__/genCommon.cpython-313.pyc and mesa-26.2.5/src/mesa/glapi/new/__pycache__/genCommon.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/mesa/main/__pycache__/format_parser.cpython-313.pyc and mesa-26.2.5/src/mesa/main/__pycache__/format_parser.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/mesa/main/__pycache__/get_hash_params.cpython-313.pyc and mesa-26.2.5/src/mesa/main/__pycache__/get_hash_params.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/util/format/__pycache__/u_format_pack.cpython-313.pyc and mesa-26.2.5/src/util/format/__pycache__/u_format_pack.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/util/format/__pycache__/u_format_parse.cpython-313.pyc and mesa-26.2.5/src/util/format/__pycache__/u_format_parse.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/util/perf/__pycache__/u_trace.cpython-313.pyc and mesa-26.2.5/src/util/perf/__pycache__/u_trace.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/vulkan/util/__pycache__/vk_entrypoints.cpython-313.pyc and mesa-26.2.5/src/vulkan/util/__pycache__/vk_entrypoints.cpython-313.pyc differ
+Binary files mesa-26.2.5/src/vulkan/util/__pycache__/vk_extensions.cpython-313.pyc and mesa-26.2.5/src/vulkan/util/__pycache__/vk_extensions.cpython-313.pyc differ

@@ -1,0 +1,18 @@
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index 359f8a2..d272847 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -2925,6 +2925,13 @@
+ 	_properties.limits.maxVertexInputAttributeOffset = _properties.limits.maxVertexInputBindingStride - 1;
+ 
+ 	_properties.limits.maxPerStageDescriptorSamplers = _metalFeatures.maxPerStageSamplerCount;
++	// pziOS patch: with Tier 2 argument buffers the samplers live in the argument buffer, so Metal's 16-per-stage limit does not apply.
++	// Report what the argument buffer allows (capped) so GL programs with more than 16 sampler uniforms can link through Zink.
++	if (_isUsingMetalArgumentBuffers && _metalFeatures.argumentBuffersTier >= MTLArgumentBuffersTier2) {
++		uint32_t big = std::min((uint32_t)_mtlDevice.maxArgumentBufferSamplerCount, (uint32_t)64);
++		if (big > _properties.limits.maxPerStageDescriptorSamplers) _properties.limits.maxPerStageDescriptorSamplers = big;
++		fprintf(stderr, "[mvk-patch] argument buffers tier 2: per-stage samplers reported as %u\n", _properties.limits.maxPerStageDescriptorSamplers);
++	} else fprintf(stderr, "[mvk-patch] argument buffers %s (tier %d): per-stage samplers stay %u\n", _isUsingMetalArgumentBuffers ? "on" : "off", (int)_metalFeatures.argumentBuffersTier, _properties.limits.maxPerStageDescriptorSamplers);
+ 	_properties.limits.maxPerStageDescriptorUniformBuffers = _metalFeatures.maxPerStageBufferCount;
+ 	_properties.limits.maxPerStageDescriptorStorageBuffers = _metalFeatures.maxPerStageBufferCount;
+ 	_properties.limits.maxPerStageDescriptorSampledImages = _metalFeatures.maxPerStageTextureCount;

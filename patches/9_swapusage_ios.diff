@@ -1,0 +1,11 @@
+--- src/jdk.management/unix/native/libmanagement_ext/OperatingSystemImpl.c	2026-10-20 23:20:01
++++ src/jdk.management/unix/native/libmanagement_ext/OperatingSystemImpl.c	2026-10-20 23:20:08
+@@ -94,7 +94,7 @@
+     struct xsw_usage vmusage;
+     size_t size = sizeof(vmusage);
+     if (sysctlbyname("vm.swapusage", &vmusage, &size, NULL, 0) != 0) {
+-        throw_internal_error(env, "sysctlbyname failed");
++        return 0;       /* pziOS: iOS does not let apps read vm.swapusage (there is no swap); report 0 instead of throwing */
+     }
+     return available ? (jlong)vmusage.xsu_avail : (jlong)vmusage.xsu_total;
+ #elif defined(_AIX)

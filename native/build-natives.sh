@@ -34,4 +34,9 @@ $CC -c -O3 -std=c++14 -I"$ASTC_SRC/Source" astc/astc_wrap.cpp -o .obj/astc_wrap.
 echo "libGLshim"
 $CC -dynamiclib -fobjc-arc -O2 -Wno-unused-function -framework Foundation -lc++ -install_name @rpath/libGLshim.dylib -Wl,-rpath,@loader_path \
   "$GL4ES_DYLIB" glshim/glshim.m .obj/*.o -o "$OUT/libGLshim.dylib"
+echo "libGLzink (optional, for the experimental Zink backend: GL entry points that forward into Mesa Zink, plus texture shrink and ASTC)"
+mkdir -p "$OUT/zink"
+$CC -dynamiclib -fobjc-arc -O2 -Wno-unused -Wno-incompatible-library-redeclaration -framework Foundation -lc++ -install_name @rpath/libGLzink.dylib \
+  glzink/glzink.c glzink/zink_tex.m .obj/*.o -o "$OUT/zink/libGLzink.dylib"
+echo "(libEGL.1.dylib, libgallium-26.2.5.dylib and libMoltenVK.dylib for $OUT/zink come from Mesa and MoltenVK, see docs/BUILDING.md section 3b)"
 ls -la "$OUT/libglfw.dylib" "$OUT/libfmodhal.dylib" "$OUT/libGLshim.dylib"

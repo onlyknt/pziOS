@@ -2,7 +2,7 @@
 
 ## Release IPA
 
-`pziOS-<version>-b42.21.ipa` is built with `scripts/make-ipa.sh` and then `scripts/inject-game-natives.sh` using the maintainer's copy of Build 42.21. It contains the app, OpenJDK for iOS, our translation layers, gl4es, MetalANGLE, the JIT helper and the game's iOS-converted native libraries. It does **not** contain game assets (`projectzomboid.jar`, `media/`, sounds, textures) or any personal file (pairing file, certificate, provisioning profile, device list).
+`pziOS-<version>-b42.22.2.ipa` is built with `scripts/make-ipa.sh` and then `scripts/inject-game-natives.sh` using the maintainer's copy of Build 42.22.2. It contains the app, OpenJDK for iOS, our translation layers, gl4es, MetalANGLE, the JIT helper and the game's iOS-converted native libraries. It does **not** contain game assets (`projectzomboid.jar`, `media/`, sounds, textures) or any personal file (pairing file, certificate, provisioning profile, device list).
 
 This project is free, non-commercial, and not for distribution on app stores.
 

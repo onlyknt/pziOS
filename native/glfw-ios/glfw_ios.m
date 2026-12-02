@@ -10,6 +10,8 @@
 #import <mach/mach_time.h>
 #import <GameController/GameController.h>
 #import <ImageIO/ImageIO.h>
+#import <Metal/Metal.h>
+#import <sys/stat.h>
 #include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
@@ -54,7 +56,13 @@ static struct {
     EGLSurface (*GetCurrentSurface)(EGLint);
     EGLDisplay (*GetCurrentDisplay)(void);
     EGLBoolean (*Terminate)(EGLDisplay);
+    EGLSurface (*CreatePbufferSurface)(EGLDisplay, EGLConfig, const EGLint *);     // Zink backend only
 } egl;
+
+// Experimental: ZOMIOS_ZINK=1 swaps the graphics stack from gl4es + MetalANGLE to Mesa Zink (full desktop OpenGL) over MoltenVK. Mesa has no
+// window surface here, so the game renders into a pbuffer and every swap blits the frame into the CAMetalLayer (zink_present).
+static int g_zink, g_zinkLog;      // g_zinkLog: ZOMIOS_ZINKLOG=1 (Developer Tools > Zink Detailed Log) adds performance and device details to jvm.log
+static char g_zinkDir[1024];
 
 static void glfwi_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void glfwi_log(const char *fmt, ...) {
@@ -65,6 +73,28 @@ static void glfwi_log(const char *fmt, ...) {
 
 static int load_egl(void) {
     if (egl.lib) return 1;
+    const char *ze = getenv("ZOMIOS_ZINK"); g_zink = ze && atoi(ze) > 0;
+    if (g_zink) {
+        Dl_info info; g_zinkDir[0] = 0;
+        if (dladdr((void *)&load_egl, &info) && info.dli_fname) { strlcpy(g_zinkDir, info.dli_fname, sizeof g_zinkDir); char *sl = strrchr(g_zinkDir, '/'); if (sl) *sl = 0; strlcat(g_zinkDir, "/zink", sizeof g_zinkDir); }
+        char path[1100]; snprintf(path, sizeof path, "%s/libMoltenVK.dylib", g_zinkDir); setenv("ZINK_VK_LIB", path, 1);
+        setenv("LIBGL_DRIVERS_PATH", g_zinkDir, 1); setenv("GALLIUM_DRIVER", "zink", 1); setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 1); setenv("ZINK_NO_NULLDESC_OK", "1", 1);
+        setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1", 0);      // lifts Metal's 16-samplers-per-stage limit (Viewpoint's shaders need more)
+        { const char *zl = getenv("ZOMIOS_ZINKLOG"); g_zinkLog = zl && atoi(zl) > 0;
+          setenv("MVK_CONFIG_LOG_LEVEL", g_zinkLog ? "3" : "1", 0); }     // detailed log: MoltenVK info (device, extensions, limits) + warnings; otherwise errors only
+        setenv("MESA_GL_VERSION_OVERRIDE", "4.5COMPAT", 0); setenv("MESA_GLSL_VERSION_OVERRIDE", "450", 0);
+        const char *cd = getenv("ZOMIOS_CACHE_DIR"); if (cd) { snprintf(path, sizeof path, "%s/mesa-shader-cache", cd); mkdir(path, 0755); setenv("MESA_SHADER_CACHE_DIR", path, 1); }
+        snprintf(path, sizeof path, "%s/libEGL.1.dylib", g_zinkDir);
+        egl.lib = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+        if (!egl.lib) { glfwi_log("cannot load Mesa EGL (%s): %s", path, dlerror()); return 0; }
+        glfwi_log("graphics backend: Mesa Zink over MoltenVK (%s)", g_zinkDir);
+#define LZ(n) *(void **)&egl.n = dlsym(egl.lib, "egl" #n); if (!egl.n) { glfwi_log("missing egl" #n); return 0; }
+        LZ(GetDisplay) LZ(Initialize) LZ(BindAPI) LZ(ChooseConfig) LZ(CreateContext) LZ(CreatePbufferSurface)
+        LZ(MakeCurrent) LZ(SwapBuffers) LZ(SwapInterval) LZ(GetProcAddress) LZ(GetError)
+        LZ(GetCurrentContext) LZ(GetCurrentSurface) LZ(GetCurrentDisplay) LZ(Terminate)
+#undef LZ
+        return 1;
+    }
     const char *names[] = {"@rpath/MetalANGLE.framework/MetalANGLE", "MetalANGLE.framework/MetalANGLE", NULL};
     for (int i = 0; names[i] && !egl.lib; i++) egl.lib = dlopen(names[i], RTLD_NOW | RTLD_LOCAL);
     if (!egl.lib) { glfwi_log("cannot load MetalANGLE: %s", dlerror()); return 0; }
@@ -210,14 +240,114 @@ static void push_key(int key, int action) { Ev e = {.type = EV_KEY, .a = key, .b
 static void push_mouse(int btn, int action) { Ev e = {.type = EV_MOUSEBTN, .a = btn, .b = action, .c = 0}; push_event(e); if (input_log_enabled()) glfwi_log("mouse button %d action %d", btn, action); }
 static void push_cursor(double x, double y) { Ev e = {.type = EV_CURSOR, .x = x, .y = y}; push_event(e); }
 
+// The aim stance is the right mouse button. The aiming stick and the auto-attack button can both want it, so it is reference counted: pressed by the
+// first holder, released by the last.
+static int g_aimRefs;
+static void aim_hold(BOOL on) {
+    if (on) { if (g_aimRefs++ == 0) push_mouse(1, GLFW_PRESS); }
+    else if (g_aimRefs > 0 && --g_aimRefs == 0) push_mouse(1, GLFW_RELEASE);
+}
+static void click_left(double hold) {
+    push_mouse(0, GLFW_PRESS);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(hold * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ push_mouse(0, GLFW_RELEASE); });
+}
+// Auto-attack: left-clicks about three times a second for as long as active() says so (the first click comes right away). The timer stops itself afterwards.
+static NSTimer *auto_attack_start(BOOL (^active)(void)) {
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (active()) click_left(0.10); });
+    return [NSTimer scheduledTimerWithTimeInterval:0.35 repeats:YES block:^(NSTimer *t) { if (active()) click_left(0.10); else [t invalidate]; }];
+}
+
+// ---- virtual gamepad: on-screen controls that the game sees as a standard controller (a GLFW joystick, GLFW gamepad ordering)
+static unsigned char g_vpadBtn[15]; static float g_vpadAx[6] = {0, 0, 0, 0, -1, -1};      // triggers rest at -1 in GLFW
+static void vpad_button(int b, BOOL down) { if (b >= 0 && b < 15) g_vpadBtn[b] = down ? 1 : 0; }
+static void vpad_axis(int a, float v) { if (a >= 0 && a < 6) g_vpadAx[a] = v; }
+static void vpad_refresh(void);
+static void pads_init(void);
+
 // ---- on-screen controls -------------------------------------------------------------------------------
-// kind: 0 = key, 1 = mouse button, 2 = toggle soft keyboard, 3 = toggle overlay
+// kind: 0 = key, 1 = mouse button, 2 = toggle soft keyboard, 3 = toggle overlay, 4 = PAD/TCH, 5 = virtual gamepad button, 6 = virtual gamepad trigger, 7 = radial/list menu (code 0 radial, 1 list), 8 = zoom/scroll (code >=0 in, <0 out)
+
+static UIColor *zo_color_hex(NSString *hex, UIColor *fallback) {
+    if (![hex isKindOfClass:NSString.class] || hex.length == 0) return fallback;
+    NSString *s = [[hex stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] stringByReplacingOccurrencesOfString:@"#" withString:@""];
+    if (s.length == 3 || s.length == 4) {
+        NSMutableString *exp = [NSMutableString stringWithCapacity:s.length * 2];
+        for (NSUInteger i = 0; i < s.length; i++) { unichar c = [s characterAtIndex:i]; [exp appendFormat:@"%C%C", c, c]; }
+        s = exp;
+    }
+    if (s.length != 6 && s.length != 8) return fallback;
+    unsigned long long val = 0;
+    NSScanner *sc = [NSScanner scannerWithString:s];
+    if (![sc scanHexLongLong:&val]) return fallback;
+    if (s.length == 6) return [UIColor colorWithRed:((val >> 16) & 0xFF) / 255.0 green:((val >> 8) & 0xFF) / 255.0 blue:(val & 0xFF) / 255.0 alpha:1.0];
+    return [UIColor colorWithRed:((val >> 24) & 0xFF) / 255.0 green:((val >> 16) & 0xFF) / 255.0 blue:((val >> 8) & 0xFF) / 255.0 alpha:(val & 0xFF) / 255.0];
+}
+
+static NSDictionary *zo_merge_style(NSDictionary *theme, NSDictionary *local) {
+    if (![theme isKindOfClass:NSDictionary.class]) return [local isKindOfClass:NSDictionary.class] ? local : nil;
+    if (![local isKindOfClass:NSDictionary.class]) return theme;
+    NSMutableDictionary *m = [theme mutableCopy];
+    [m addEntriesFromDictionary:local];
+    return m;
+}
+
+static CGPathRef zo_diamond_path(CGRect r) {
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    [p moveToPoint:CGPointMake(CGRectGetMidX(r), CGRectGetMinY(r))];
+    [p addLineToPoint:CGPointMake(CGRectGetMaxX(r), CGRectGetMidY(r))];
+    [p addLineToPoint:CGPointMake(CGRectGetMidX(r), CGRectGetMaxY(r))];
+    [p addLineToPoint:CGPointMake(CGRectGetMinX(r), CGRectGetMidY(r))];
+    [p closePath];
+    return p.CGPath;
+}
+
+@class ZOButton;
+
+@interface ZOPieWheel : UIView
+@property (nonatomic, strong) NSArray<ZOButton *> *slices;
+@property (nonatomic, strong) NSMutableArray<CAShapeLayer *> *wedgeLayers;
+@property (nonatomic, weak) ZOButton *owner;
+@property (nonatomic) CGFloat innerRadius, outerRadius, startAngleDeg, sweepAngleDeg, baseAlpha, borderW;
+@property (nonatomic) NSInteger highlightedIndex;
+@property (nonatomic, strong) UIColor *normalFill, *activeFill, *normalBorder, *activeBorder, *textColor;
+- (instancetype)initWithSlices:(NSArray<ZOButton *> *)slices innerRadius:(CGFloat)ir outerRadius:(CGFloat)orad startAngle:(CGFloat)start sweepAngle:(CGFloat)sweep style:(NSDictionary *)st;
+- (NSInteger)sliceIndexAtPoint:(CGPoint)ptInSelf;
+- (void)fireSliceAtIndex:(NSInteger)idx;
+@end
+
 @interface ZOButton : UIView
 @property (nonatomic) int kind, code;
 @property (nonatomic, strong) UILabel *label;
+@property (nonatomic, strong) UIImageView *iconView;
+@property (nonatomic, strong) UIVisualEffectView *blurView;
+@property (nonatomic, strong) CAShapeLayer *shapeFillLayer, *shapeStrokeLayer;
 @property (nonatomic) BOOL down;
 @property (nonatomic) CGPoint norm;      // centre as a fraction of the view (from the saved layout); (0,0) = use the built-in position
+// Custom design language
+@property (nonatomic, strong) NSDictionary *resolvedStyle;
+@property (nonatomic, strong) NSString *shapeName;
+@property (nonatomic) CGFloat customCornerRadius, borderW, baseAlpha;
+@property (nonatomic, strong) UIColor *normalFill, *activeFill, *normalBorder, *activeBorder, *textColor;
+// Menu configuration (kind == 7)
+@property (nonatomic, strong) NSMutableArray<ZOButton *> *menuChildren;
+@property (nonatomic, strong) NSString *menuLayout, *menuTrigger;
+@property (nonatomic) CGFloat menuRadius, menuInnerRadius, menuStartAngle, menuSweepAngle, menuGap;
+@property (nonatomic) NSInteger menuColumns, holdHoverIndex;
+@property (nonatomic) BOOL menuAutoClose, menuOpen;
+@property (nonatomic, strong) ZOPieWheel *pieWheel;
+// Custom behaviors
+@property (nonatomic) BOOL toggleMode, toggledOn, swipeConsumed;
+@property (nonatomic, strong) NSArray<NSNumber *> *chordCodes;
+@property (nonatomic) NSInteger repeatMs;
+@property (nonatomic, strong) NSDictionary *swipeUp, *swipeDown, *swipeLeft, *swipeRight;
+@property (nonatomic) CGPoint touchStartPt;
+@property (nonatomic, weak) ZOButton *parentMenu;
+@property (nonatomic, strong) NSTimer *repeatTimer;
 + (instancetype)buttonWithTitle:(NSString *)t kind:(int)k code:(int)c size:(CGFloat)size;
++ (instancetype)buttonWithTitle:(NSString *)t kind:(int)k code:(int)c size:(CGFloat)size style:(NSDictionary *)st;
+- (void)setMenuOpen:(BOOL)open animated:(BOOL)animated;
+- (void)layoutMenuInView:(UIView *)host;
+- (void)emitActionDown:(BOOL)d;
 @end
 @interface GLFWiOSView : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic) GLFWwindow *win;
@@ -228,6 +358,8 @@ static void push_cursor(double x, double y) { Ev e = {.type = EV_CURSOR, .x = x,
 @property (nonatomic) CFTimeInterval pressTime;
 @property (nonatomic) BOOL pointerDown;
 @property (nonatomic, weak) UITouch *pointerTouch;
+@property (nonatomic, strong) NSMapTable<UITouch *, NSNumber *> *touchStarts;      // when each finger on empty screen landed (for the two-finger scroll rule)
+@property (nonatomic) UIPanGestureRecognizer *scrollPan;
 @property (nonatomic) BOOL trackpad;                 // YES: relative virtual cursor; NO: direct touch
 @property (nonatomic) CGPoint cursorPt, lastPt, startPt;
 @property (nonatomic) CFTimeInterval startTime;
@@ -248,31 +380,519 @@ static void push_cursor(double x, double y) { Ev e = {.type = EV_CURSOR, .x = x,
 - (BOOL)installSavedLayout;
 @end
 
+@implementation ZOPieWheel
+- (instancetype)initWithSlices:(NSArray<ZOButton *> *)slices innerRadius:(CGFloat)ir outerRadius:(CGFloat)orad startAngle:(CGFloat)start sweepAngle:(CGFloat)sweep style:(NSDictionary *)st {
+    CGFloat dim = orad * 2.0 + 8.0;
+    if ((self = [super initWithFrame:CGRectMake(0, 0, dim, dim)])) {
+        self.multipleTouchEnabled = NO;
+        self.backgroundColor = UIColor.clearColor;
+        _slices = slices; _innerRadius = ir; _outerRadius = orad; _startAngleDeg = start; _sweepAngleDeg = sweep; _highlightedIndex = -1;
+        _normalFill = zo_color_hex(st[@"fill"], [UIColor colorWithWhite:0.1 alpha:0.65]);
+        _activeFill = zo_color_hex(st[@"activeFill"], [UIColor colorWithRed:0.9 green:0.3 blue:0.2 alpha:0.8]);
+        _normalBorder = zo_color_hex(st[@"border"], [UIColor colorWithWhite:1 alpha:0.55]);
+        _activeBorder = zo_color_hex(st[@"activeBorder"], UIColor.whiteColor);
+        _textColor = zo_color_hex(st[@"textColor"], UIColor.whiteColor);
+        _borderW = [st[@"borderWidth"] respondsToSelector:@selector(doubleValue)] ? MAX(0, MIN(8, [st[@"borderWidth"] doubleValue])) : 1.5;
+        _wedgeLayers = [NSMutableArray arrayWithCapacity:slices.count];
+        NSUInteger n = slices.count;
+        if (n > 0) {
+            CGPoint c = CGPointMake(dim * 0.5, dim * 0.5);
+            CGFloat totalRad = sweep * M_PI / 180.0;
+            CGFloat startRad = start * M_PI / 180.0;
+            CGFloat step = totalRad / (CGFloat)n;
+            CGFloat gapRad = (n > 1) ? MIN(0.06, 3.0 / MAX(ir, 20.0)) : 0.0;
+            CGFloat midR = (ir + orad) * 0.5;
+            for (NSUInteger i = 0; i < n; i++) {
+                CGFloat a0 = startRad + (CGFloat)i * step + gapRad * 0.5;
+                CGFloat a1 = startRad + (CGFloat)(i + 1) * step - gapRad * 0.5;
+                UIBezierPath *p = [UIBezierPath bezierPath];
+                [p addArcWithCenter:c radius:orad startAngle:a0 endAngle:a1 clockwise:YES];
+                [p addArcWithCenter:c radius:ir startAngle:a1 endAngle:a0 clockwise:NO];
+                [p closePath];
+                CAShapeLayer *wl = [CAShapeLayer layer];
+                wl.path = p.CGPath;
+                ZOButton *sb = slices[i];
+                wl.fillColor = (sb.normalFill ?: _normalFill).CGColor;
+                wl.strokeColor = (sb.normalBorder ?: _normalBorder).CGColor;
+                wl.lineWidth = _borderW;
+                [self.layer addSublayer:wl];
+                [_wedgeLayers addObject:wl];
+
+                CGFloat amid = (a0 + a1) * 0.5;
+                CGPoint lp = CGPointMake(c.x + cos(amid) * midR, c.y + sin(amid) * midR);
+                NSString *sym = [sb.resolvedStyle[@"icon"] isKindOfClass:NSString.class] ? sb.resolvedStyle[@"icon"] : nil;
+                if (sym.length) {
+                    UIImage *img = [UIImage systemImageNamed:sym];
+                    if (img) {
+                        UIImageView *iv = [[UIImageView alloc] initWithImage:img];
+                        iv.tintColor = sb.textColor ?: _textColor;
+                        iv.contentMode = UIViewContentModeScaleAspectFit;
+                        iv.frame = CGRectMake(0, 0, 18, 18);
+                        iv.center = CGPointMake(lp.x, sb.label.text.length ? lp.y - 7 : lp.y);
+                        iv.userInteractionEnabled = NO;
+                        [self addSubview:iv];
+                    }
+                }
+                if (sb.label.text.length) {
+                    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(0, 0, 56, 18)];
+                    lbl.text = sb.label.text; lbl.textAlignment = NSTextAlignmentCenter;
+                    lbl.textColor = sb.textColor ?: _textColor;
+                    lbl.font = [UIFont boldSystemFontOfSize:12];
+                    lbl.userInteractionEnabled = NO;
+                    lbl.center = sym.length ? CGPointMake(lp.x, lp.y + 8) : lp;
+                    [self addSubview:lbl];
+                }
+            }
+        }
+    }
+    return self;
+}
+- (NSInteger)sliceIndexAtPoint:(CGPoint)pt {
+    NSUInteger n = self.slices.count;
+    if (n == 0) return -1;
+    CGPoint c = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
+    CGFloat dx = pt.x - c.x, dy = pt.y - c.y, r = hypot(dx, dy);
+    if (r < self.innerRadius * 0.8 || r > self.outerRadius * 1.45) return -1;
+    CGFloat ang = atan2(dy, dx) * 180.0 / M_PI;
+    CGFloat rel = fmod(ang - self.startAngleDeg, 360.0);
+    if (rel < 0) rel += 360.0;
+    CGFloat sweep = fabs(self.sweepAngleDeg);
+    if (sweep < 359.0 && rel > sweep) return -1;
+    NSInteger idx = (NSInteger)floor((rel / MAX(sweep, 1.0)) * (CGFloat)n);
+    return (idx >= 0 && idx < (NSInteger)n) ? idx : -1;
+}
+- (void)setHighlightedIndex:(NSInteger)idx {
+    if (_highlightedIndex == idx) return;
+    _highlightedIndex = idx;
+    for (NSUInteger i = 0; i < self.wedgeLayers.count; i++) {
+        BOOL hi = ((NSInteger)i == idx);
+        ZOButton *sb = self.slices[i];
+        self.wedgeLayers[i].fillColor = (hi ? (sb.activeFill ?: self.activeFill) : (sb.normalFill ?: self.normalFill)).CGColor;
+        self.wedgeLayers[i].strokeColor = (hi ? (sb.activeBorder ?: self.activeBorder) : (sb.normalBorder ?: self.normalBorder)).CGColor;
+    }
+}
+- (void)fireSliceAtIndex:(NSInteger)idx {
+    if (idx < 0 || idx >= (NSInteger)self.slices.count) return;
+    ZOButton *sb = self.slices[idx];
+    if (sb.toggleMode) {
+        sb.toggledOn = !sb.toggledOn;
+        [sb emitActionDown:sb.toggledOn];
+    } else {
+        [sb emitActionDown:YES];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.09 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [sb emitActionDown:NO];
+        });
+    }
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+    self.highlightedIndex = [self sliceIndexAtPoint:[ts.anyObject locationInView:self]];
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+    self.highlightedIndex = [self sliceIndexAtPoint:[ts.anyObject locationInView:self]];
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+    NSInteger idx = [self sliceIndexAtPoint:[ts.anyObject locationInView:self]];
+    [self fireSliceAtIndex:idx];
+    self.highlightedIndex = -1;
+    if (self.owner && self.owner.menuAutoClose) [self.owner setMenuOpen:NO animated:YES];
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { self.highlightedIndex = -1; }
+@end
+
 @implementation ZOButton
 + (instancetype)buttonWithTitle:(NSString *)t kind:(int)k code:(int)c size:(CGFloat)size {
-    ZOButton *b = [[ZOButton alloc] initWithFrame:CGRectMake(0, 0, size, size)];
-    b.kind = k; b.code = c; b.multipleTouchEnabled = YES;
-    b.backgroundColor = [UIColor colorWithWhite:0.1 alpha:0.45];
-    b.layer.cornerRadius = size / 2; b.layer.borderWidth = 2; b.layer.borderColor = [UIColor colorWithWhite:1 alpha:0.6].CGColor;
-    b.label = [[UILabel alloc] initWithFrame:b.bounds];
-    b.label.text = t; b.label.textAlignment = NSTextAlignmentCenter; b.label.textColor = UIColor.whiteColor;
-    b.label.font = [UIFont boldSystemFontOfSize:size > 50 ? 15 : 12]; b.label.userInteractionEnabled = NO;
+    return [self buttonWithTitle:t kind:k code:c size:size style:nil];
+}
++ (instancetype)buttonWithTitle:(NSString *)t kind:(int)k code:(int)c size:(CGFloat)size style:(NSDictionary *)st {
+    CGFloat w = [st[@"width"] respondsToSelector:@selector(doubleValue)] ? MAX(24, MIN(240, [st[@"width"] doubleValue])) : size;
+    CGFloat h = [st[@"height"] respondsToSelector:@selector(doubleValue)] ? MAX(24, MIN(240, [st[@"height"] doubleValue])) : size;
+    ZOButton *b = [[ZOButton alloc] initWithFrame:CGRectMake(0, 0, w, h)];
+    b.kind = k; b.code = c; b.baseAlpha = 1.0; b.multipleTouchEnabled = YES;
+    b.resolvedStyle = st;
+    b.shapeName = [st[@"shape"] isKindOfClass:NSString.class] ? [st[@"shape"] lowercaseString] : @"circle";
+    b.customCornerRadius = [st[@"cornerRadius"] respondsToSelector:@selector(doubleValue)] ? MAX(0, MIN(100, [st[@"cornerRadius"] doubleValue])) : (MIN(w, h) * 0.25);
+    b.borderW = [st[@"borderWidth"] respondsToSelector:@selector(doubleValue)] ? MAX(0, MIN(8, [st[@"borderWidth"] doubleValue])) : 2.0;
+    b.normalFill = zo_color_hex(st[@"fill"], [UIColor colorWithWhite:0.1 alpha:0.45]);
+    b.activeFill = zo_color_hex(st[@"activeFill"], [UIColor colorWithRed:0.9 green:0.3 blue:0.2 alpha:0.75]);
+    b.normalBorder = zo_color_hex(st[@"border"], [UIColor colorWithWhite:1 alpha:0.6]);
+    b.activeBorder = zo_color_hex(st[@"activeBorder"], [UIColor colorWithWhite:1 alpha:0.95]);
+    b.textColor = zo_color_hex(st[@"textColor"], UIColor.whiteColor);
+    b.menuLayout = (k == 7 && c == 1) ? @"list" : @"ring";
+    b.menuTrigger = @"tap";
+    b.menuAutoClose = NO;
+    b.holdHoverIndex = -1;
+
+    if ([st[@"blur"] respondsToSelector:@selector(boolValue)] && [st[@"blur"] boolValue]) {
+        UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+        bv.frame = b.bounds; bv.userInteractionEnabled = NO; bv.clipsToBounds = YES;
+        [b addSubview:bv]; b.blurView = bv;
+    }
+
+    if ([b.shapeName isEqualToString:@"diamond"]) {
+        b.backgroundColor = UIColor.clearColor;
+        CAShapeLayer *fl = [CAShapeLayer layer]; fl.path = zo_diamond_path(b.bounds); fl.fillColor = b.normalFill.CGColor;
+        [b.layer addSublayer:fl]; b.shapeFillLayer = fl;
+        CAShapeLayer *sl = [CAShapeLayer layer]; sl.path = zo_diamond_path(b.bounds); sl.fillColor = UIColor.clearColor.CGColor; sl.strokeColor = b.normalBorder.CGColor; sl.lineWidth = b.borderW;
+        [b.layer addSublayer:sl]; b.shapeStrokeLayer = sl;
+        if (b.blurView) { CAShapeLayer *ml = [CAShapeLayer layer]; ml.path = zo_diamond_path(b.bounds); b.blurView.layer.mask = ml; }
+    } else {
+        CGFloat cr = ([b.shapeName isEqualToString:@"rounded"] || [b.shapeName isEqualToString:@"roundedrect"]) ? b.customCornerRadius : (MIN(w, h) / 2.0);
+        b.layer.cornerRadius = cr;
+        b.layer.borderWidth = b.borderW;
+        b.layer.borderColor = b.normalBorder.CGColor;
+        b.backgroundColor = b.normalFill;
+        if (b.blurView) b.blurView.layer.cornerRadius = cr;
+    }
+
+    NSString *sym = [st[@"icon"] isKindOfClass:NSString.class] ? st[@"icon"] : nil;
+    CGFloat fs = [st[@"fontSize"] respondsToSelector:@selector(doubleValue)] ? MAX(8, MIN(36, [st[@"fontSize"] doubleValue])) : (MIN(w, h) > 50 ? 15 : 12);
+    if (sym.length) {
+        UIImage *img = [UIImage systemImageNamed:sym];
+        if (img) {
+            UIImageView *iv = [[UIImageView alloc] initWithImage:img];
+            iv.tintColor = b.textColor; iv.contentMode = UIViewContentModeScaleAspectFit;
+            CGFloat isz = MIN(w, h) * 0.34;
+            iv.frame = CGRectMake((w - isz) * 0.5, t.length ? (h * 0.20) : (h - isz) * 0.5, isz, isz);
+            iv.userInteractionEnabled = NO;
+            [b addSubview:iv]; b.iconView = iv;
+        }
+    }
+    b.label = [[UILabel alloc] initWithFrame:b.iconView ? CGRectMake(4, h * 0.54, w - 8, h * 0.36) : b.bounds];
+    b.label.text = t; b.label.textAlignment = NSTextAlignmentCenter; b.label.textColor = b.textColor;
+    b.label.font = [UIFont boldSystemFontOfSize:b.iconView ? MAX(9, MIN(w, h) * 0.18) : fs];
+    b.label.adjustsFontSizeToFitWidth = YES; b.label.minimumScaleFactor = 0.6;
+    b.label.userInteractionEnabled = NO;
     [b addSubview:b.label];
     return b;
 }
-- (void)setDown:(BOOL)d {
-    if (_down == d) return; _down = d;
-    self.backgroundColor = d ? [UIColor colorWithRed:0.9 green:0.3 blue:0.2 alpha:0.75] : [UIColor colorWithWhite:0.1 alpha:0.45];
-    GLFWiOSView *gv = (GLFWiOSView *)self.superview;
+- (void)refreshAppearance {
+    BOOL lit = self.down || self.toggledOn || (self.kind == 7 && self.menuOpen);
+    UIColor *fc = lit ? (self.activeFill ?: [UIColor colorWithRed:0.9 green:0.3 blue:0.2 alpha:0.75]) : (self.normalFill ?: [UIColor colorWithWhite:0.1 alpha:0.45]);
+    UIColor *bc = lit ? (self.activeBorder ?: [UIColor colorWithWhite:1 alpha:0.95]) : (self.normalBorder ?: [UIColor colorWithWhite:1 alpha:0.6]);
+    if (self.shapeFillLayer) {
+        self.shapeFillLayer.fillColor = fc.CGColor;
+        self.shapeStrokeLayer.strokeColor = bc.CGColor;
+    } else {
+        self.backgroundColor = fc;
+        self.layer.borderColor = bc.CGColor;
+    }
+}
+- (NSArray<NSValue *> *)targetCentersInView:(UIView *)host {
+    NSUInteger n = self.menuChildren.count;
+    NSMutableArray<NSValue *> *out = [NSMutableArray arrayWithCapacity:n];
+    if (n == 0 || !host) return out;
+    UIEdgeInsets in = host.safeAreaInsets;
+    CGFloat W = host.bounds.size.width, H = host.bounds.size.height;
+    CGFloat L = MAX(in.left, 12), R = MAX(in.right, 12), T = MAX(in.top, 10), B = MAX(in.bottom, 12);
+    CGFloat cs = self.menuChildren.firstObject.bounds.size.width;
+    CGFloat hw = cs * 0.5;
+    CGFloat gap = self.menuGap > 0 ? self.menuGap : 8.0;
+    NSString *ml = self.menuLayout ?: ((self.code == 1) ? @"list" : @"ring");
+    if ([ml isEqualToString:@"list"]) {
+        CGFloat step = cs + gap;
+        BOOL up = self.center.y > H * 0.5;
+        CGFloat avail = up ? MAX(step, self.center.y - self.bounds.size.height * 0.5 - T - hw) : MAX(step, H - B - hw - (self.center.y + self.bounds.size.height * 0.5));
+        NSUInteger perCol = MAX(1, (NSUInteger)floor(avail / step));
+        CGFloat colDir = (self.center.x > W * 0.5) ? -1.0 : 1.0;
+        for (NSUInteger i = 0; i < n; i++) {
+            NSUInteger col = i / perCol, row = i % perCol;
+            CGFloat cx = self.center.x + colDir * (CGFloat)col * step;
+            CGFloat offset = self.bounds.size.height * 0.5 + 10.0 + hw + (CGFloat)row * step;
+            CGFloat cy = up ? (self.center.y - offset) : (self.center.y + offset);
+            [out addObject:[NSValue valueWithCGPoint:CGPointMake(MIN(MAX(cx, L + hw), W - R - hw), MIN(MAX(cy, T + hw), H - B - hw))]];
+        }
+    } else if ([ml isEqualToString:@"grid"]) {
+        NSUInteger cols = MAX(1, (NSUInteger)(self.menuColumns > 0 ? self.menuColumns : 3));
+        CGFloat step = cs + gap;
+        NSUInteger rows = (n + cols - 1) / cols;
+        BOOL up = self.center.y > H * 0.5;
+        CGFloat totalW = (CGFloat)MIN(n, cols) * step - gap;
+        CGFloat startX = MIN(MAX(self.center.x - totalW * 0.5 + hw, L + hw), W - R - hw - MAX(0, totalW - cs));
+        for (NSUInteger i = 0; i < n; i++) {
+            NSUInteger r = i / cols, c = i % cols;
+            CGFloat cx = startX + (CGFloat)c * step;
+            CGFloat offset = self.bounds.size.height * 0.5 + 10.0 + hw + (CGFloat)(up ? (rows - 1 - r) : r) * step;
+            CGFloat cy = up ? (self.center.y - offset) : (self.center.y + offset);
+            [out addObject:[NSValue valueWithCGPoint:CGPointMake(MIN(MAX(cx, L + hw), W - R - hw), MIN(MAX(cy, T + hw), H - B - hw))]];
+        }
+    } else if ([ml isEqualToString:@"arc"]) {
+        CGFloat rad = self.menuRadius > 0 ? self.menuRadius : MAX(self.bounds.size.width * 0.5 + hw + 18.0, 96.0);
+        rad = MIN(rad, MIN(W, H) * 0.42);
+        CGFloat startRad = (self.menuSweepAngle != 0 ? self.menuStartAngle : -180.0) * M_PI / 180.0;
+        CGFloat sweepRad = (self.menuSweepAngle != 0 ? self.menuSweepAngle : 180.0) * M_PI / 180.0;
+        for (NSUInteger i = 0; i < n; i++) {
+            CGFloat t = (n > 1) ? ((CGFloat)i / (CGFloat)(n - 1)) : 0.5;
+            CGFloat ang = startRad + t * sweepRad;
+            CGFloat cx = MIN(MAX(self.center.x + cos(ang) * rad, L + hw), W - R - hw);
+            CGFloat cy = MIN(MAX(self.center.y + sin(ang) * rad, T + hw), H - B - hw);
+            [out addObject:[NSValue valueWithCGPoint:CGPointMake(cx, cy)]];
+        }
+    } else {
+        // Ring (default)
+        CGFloat rad = self.menuRadius > 0 ? self.menuRadius : MAX(self.bounds.size.width * 0.5 + hw + 14.0, ((CGFloat)n * (cs + 6.0)) / (2.0 * M_PI));
+        rad = MIN(rad, MIN(W, H) * 0.38);
+        CGFloat startRad = (self.menuStartAngle != 0 ? self.menuStartAngle : -90.0) * M_PI / 180.0;
+        for (NSUInteger i = 0; i < n; i++) {
+            CGFloat ang = startRad + (2.0 * M_PI * (CGFloat)i) / (CGFloat)n;
+            CGFloat cx = MIN(MAX(self.center.x + cos(ang) * rad, L + hw), W - R - hw);
+            CGFloat cy = MIN(MAX(self.center.y + sin(ang) * rad, T + hw), H - B - hw);
+            [out addObject:[NSValue valueWithCGPoint:CGPointMake(cx, cy)]];
+        }
+    }
+    return out;
+}
+- (void)layoutMenuInView:(UIView *)host {
+    if (self.pieWheel && host) {
+        UIEdgeInsets in = host.safeAreaInsets;
+        CGFloat W = host.bounds.size.width, H = host.bounds.size.height;
+        CGFloat hw = self.pieWheel.bounds.size.width * 0.5;
+        CGFloat L = MAX(in.left, 8), R = MAX(in.right, 8), T = MAX(in.top, 8), B = MAX(in.bottom, 8);
+        self.pieWheel.center = CGPointMake(MIN(MAX(self.center.x, L + hw), W - R - hw), MIN(MAX(self.center.y, T + hw), H - B - hw));
+        return;
+    }
+    NSArray<NSValue *> *pts = [self targetCentersInView:host];
+    for (NSUInteger i = 0; i < self.menuChildren.count && i < pts.count; i++) {
+        self.menuChildren[i].center = pts[i].CGPointValue;
+    }
+}
+- (void)setMenuOpen:(BOOL)open animated:(BOOL)animated {
+    if (_menuOpen == open) return;
+    _menuOpen = open;
+    [self refreshAppearance];
+    UIView *host = self.superview;
+    if (self.menuChildren.count == 0 || !host) return;
+    if ([self.menuLayout isEqualToString:@"pie"]) {
+        if (!self.pieWheel) {
+            CGFloat orad = self.menuRadius > 0 ? self.menuRadius : MIN(124.0, MIN(host.bounds.size.width, host.bounds.size.height) * 0.34);
+            CGFloat irad = self.menuInnerRadius > 0 ? self.menuInnerRadius : MAX(self.bounds.size.width * 0.5 + 6.0, 34.0);
+            if (irad >= orad - 20.0) irad = orad * 0.35;
+            CGFloat start = self.menuStartAngle != 0 ? self.menuStartAngle : -90.0;
+            CGFloat sweep = self.menuSweepAngle != 0 ? self.menuSweepAngle : 360.0;
+            ZOPieWheel *pw = [[ZOPieWheel alloc] initWithSlices:self.menuChildren innerRadius:irad outerRadius:orad startAngle:start sweepAngle:sweep style:self.resolvedStyle];
+            pw.owner = self; pw.hidden = YES;
+            [host addSubview:pw]; self.pieWheel = pw;
+        }
+        [self layoutMenuInView:host];
+        if (open) {
+            self.pieWheel.hidden = NO; self.pieWheel.alpha = 0;
+            self.pieWheel.transform = CGAffineTransformMakeScale(0.65, 0.65);
+            [host bringSubviewToFront:self.pieWheel];
+            [host bringSubviewToFront:self];
+            void (^apply)(void) = ^{ self.pieWheel.alpha = self.baseAlpha > 0 ? self.baseAlpha : self.alpha; self.pieWheel.transform = CGAffineTransformIdentity; };
+            if (animated) [UIView animateWithDuration:0.15 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:apply completion:nil];
+            else apply();
+        } else {
+            self.pieWheel.highlightedIndex = -1;
+            void (^collapse)(void) = ^{ self.pieWheel.alpha = 0; self.pieWheel.transform = CGAffineTransformMakeScale(0.65, 0.65); };
+            void (^done)(BOOL) = ^(BOOL f) { if (!self.menuOpen) { self.pieWheel.hidden = YES; self.pieWheel.transform = CGAffineTransformIdentity; } };
+            if (animated) [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:collapse completion:done];
+            else { collapse(); done(YES); }
+        }
+        return;
+    }
+    if (open) {
+        NSArray<NSValue *> *pts = [self targetCentersInView:host];
+        for (NSUInteger i = 0; i < self.menuChildren.count && i < pts.count; i++) {
+            ZOButton *c = self.menuChildren[i];
+            c.hidden = NO; c.center = self.center; c.alpha = 0;
+            c.transform = CGAffineTransformMakeScale(0.5, 0.5);
+            [host bringSubviewToFront:c];
+        }
+        [host bringSubviewToFront:self];
+        void (^apply)(void) = ^{
+            for (NSUInteger i = 0; i < self.menuChildren.count && i < pts.count; i++) {
+                ZOButton *c = self.menuChildren[i];
+                c.center = pts[i].CGPointValue;
+                c.alpha = c.baseAlpha > 0 ? c.baseAlpha : self.alpha;
+                c.transform = CGAffineTransformIdentity;
+            }
+        };
+        if (animated) [UIView animateWithDuration:0.15 delay:0 options:UIViewAnimationOptionCurveEaseOut animations:apply completion:nil];
+        else apply();
+    } else {
+        void (^collapse)(void) = ^{
+            for (ZOButton *c in self.menuChildren) {
+                c.center = self.center; c.alpha = 0;
+                c.transform = CGAffineTransformMakeScale(0.5, 0.5);
+            }
+        };
+        void (^done)(BOOL) = ^(BOOL finished) {
+            if (self.menuOpen) return;
+            for (ZOButton *c in self.menuChildren) { c.hidden = YES; c.transform = CGAffineTransformIdentity; }
+        };
+        if (animated) [UIView animateWithDuration:0.12 delay:0 options:UIViewAnimationOptionCurveEaseIn animations:collapse completion:done];
+        else { collapse(); done(YES); }
+    }
+}
+- (void)fireScroll {
+    Ev e = {.type = EV_SCROLL, .x = 0, .y = (self.code >= 0 ? 1.0 : -1.0)};
+    push_event(e);
+}
+- (void)emitActionDown:(BOOL)d {
+    if (self.chordCodes.count > 0) {
+        if (d) { for (NSNumber *n in self.chordCodes) push_key(n.intValue, GLFW_PRESS); }
+        else { for (NSNumber *n in [self.chordCodes reverseObjectEnumerator]) push_key(n.intValue, GLFW_RELEASE); }
+        return;
+    }
     if (self.kind == 0) push_key(self.code, d ? GLFW_PRESS : GLFW_RELEASE);
     else if (self.kind == 1) push_mouse(self.code, d ? GLFW_PRESS : GLFW_RELEASE);
-    else if (d && self.kind == 2) [gv toggleKeyboard];
-    else if (d && self.kind == 3) [gv toggleControls];
-    else if (d && self.kind == 4) [gv toggleMode];
+    else if (self.kind == 5) vpad_button(self.code, d);
+    else if (self.kind == 6) vpad_axis(4 + (self.code ? 1 : 0), d ? 1.0f : -1.0f);
+    else if (self.kind == 8 && d) [self fireScroll];
 }
-- (void)touchesBegan:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { self.down = YES; }
-- (void)touchesEnded:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { self.down = NO; }
-- (void)touchesCancelled:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { self.down = NO; }
+- (void)fireActionDict:(NSDictionary *)act {
+    if (![act isKindOfClass:NSDictionary.class]) return;
+    NSArray *codes = [act[@"codes"] isKindOfClass:NSArray.class] ? act[@"codes"] : nil;
+    if (codes.count > 0) {
+        for (id n in codes) if ([n respondsToSelector:@selector(intValue)]) push_key([n intValue], GLFW_PRESS);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.09 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            for (id n in [codes reverseObjectEnumerator]) if ([n respondsToSelector:@selector(intValue)]) push_key([n intValue], GLFW_RELEASE);
+        });
+        return;
+    }
+    NSString *ks = [act[@"kind"] isKindOfClass:NSString.class] ? act[@"kind"] : @"key";
+    int c = [act[@"code"] intValue];
+    if ([ks isEqualToString:@"scroll"]) { Ev e = {.type = EV_SCROLL, .x = 0, .y = (c >= 0 ? 1.0 : -1.0)}; push_event(e); return; }
+    int k = [ks isEqualToString:@"mouse"] ? 1 : [ks isEqualToString:@"padbtn"] ? 5 : [ks isEqualToString:@"padtrig"] ? 6 : 0;
+    if (k == 0) push_key(c, GLFW_PRESS);
+    else if (k == 1) push_mouse(c, GLFW_PRESS);
+    else if (k == 5) vpad_button(c, YES);
+    else if (k == 6) vpad_axis(4 + (c ? 1 : 0), 1.0f);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.09 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (k == 0) push_key(c, GLFW_RELEASE);
+        else if (k == 1) push_mouse(c, GLFW_RELEASE);
+        else if (k == 5) vpad_button(c, NO);
+        else if (k == 6) vpad_axis(4 + (c ? 1 : 0), -1.0f);
+    });
+}
+- (void)setDown:(BOOL)d {
+    if (_down == d) return; _down = d;
+    [self refreshAppearance];
+    GLFWiOSView *gv = (GLFWiOSView *)self.superview;
+    if (self.kind == 7) {
+        if (d && ![self.menuTrigger isEqualToString:@"hold"]) [self setMenuOpen:!self.menuOpen animated:YES];
+        return;
+    }
+    if (self.kind == 2) { if (d) [gv toggleKeyboard]; return; }
+    if (self.kind == 3) { if (d) [gv toggleControls]; return; }
+    if (self.kind == 4) { if (d) [gv toggleMode]; return; }
+    if (self.kind == 8 || self.repeatMs > 0) {
+        [self.repeatTimer invalidate]; self.repeatTimer = nil;
+        if (d) {
+            [self emitActionDown:YES];
+            NSTimeInterval interval = (self.repeatMs > 0 ? self.repeatMs : 120) / 1000.0;
+            __weak ZOButton *wb = self;
+            self.repeatTimer = [NSTimer scheduledTimerWithTimeInterval:interval repeats:YES block:^(NSTimer *t) {
+                if (!wb || !wb.down) { [t invalidate]; return; }
+                if (wb.kind == 8) [wb fireScroll];
+                else { [wb emitActionDown:NO]; [wb emitActionDown:YES]; }
+            }];
+        } else if (self.kind != 8) {
+            [self emitActionDown:NO];
+        }
+        return;
+    }
+    [self emitActionDown:d];
+}
+- (void)updateHoldHover:(UITouch *)t {
+    UIView *host = self.superview;
+    if (!host) return;
+    if (self.pieWheel) {
+        NSInteger idx = [self.pieWheel sliceIndexAtPoint:[t locationInView:self.pieWheel]];
+        self.holdHoverIndex = idx;
+        self.pieWheel.highlightedIndex = idx;
+        return;
+    }
+    CGPoint p = [t locationInView:host];
+    NSInteger best = -1; CGFloat bestD = 1e9;
+    for (NSUInteger i = 0; i < self.menuChildren.count; i++) {
+        ZOButton *c = self.menuChildren[i];
+        CGFloat d = hypot(p.x - c.center.x, p.y - c.center.y);
+        if (d <= c.bounds.size.width * 0.72 && d < bestD) { bestD = d; best = (NSInteger)i; }
+    }
+    self.holdHoverIndex = best;
+    for (NSUInteger i = 0; i < self.menuChildren.count; i++) {
+        ZOButton *c = self.menuChildren[i];
+        BOOL hi = ((NSInteger)i == best);
+        if (c.shapeFillLayer) c.shapeFillLayer.fillColor = (hi ? c.activeFill : c.normalFill).CGColor;
+        else c.backgroundColor = hi ? c.activeFill : c.normalFill;
+    }
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+    if (self.kind == 7 && [self.menuTrigger isEqualToString:@"hold"]) {
+        self.down = YES;
+        self.holdHoverIndex = -1;
+        [self setMenuOpen:YES animated:YES];
+        return;
+    }
+    if (self.toggleMode && self.kind != 7) {
+        self.toggledOn = !self.toggledOn;
+        [self emitActionDown:self.toggledOn];
+        [self refreshAppearance];
+        return;
+    }
+    self.swipeConsumed = NO;
+    self.touchStartPt = [t.anyObject locationInView:self];
+    self.down = YES;
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+    if (self.kind == 7 && [self.menuTrigger isEqualToString:@"hold"]) {
+        [self updateHoldHover:t.anyObject];
+        return;
+    }
+    if (!self.swipeConsumed && (self.swipeUp || self.swipeDown || self.swipeLeft || self.swipeRight)) {
+        CGPoint p = [t.anyObject locationInView:self];
+        CGFloat dx = p.x - self.touchStartPt.x, dy = p.y - self.touchStartPt.y;
+        if (hypot(dx, dy) >= 18.0) {
+            NSDictionary *act = (fabs(dx) > fabs(dy)) ? (dx > 0 ? self.swipeRight : self.swipeLeft) : (dy > 0 ? self.swipeDown : self.swipeUp);
+            if (act) {
+                self.swipeConsumed = YES;
+                self.down = NO;
+                [self fireActionDict:act];
+            }
+        }
+    }
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+    if (self.kind == 7 && [self.menuTrigger isEqualToString:@"hold"]) {
+        NSInteger idx = self.holdHoverIndex;
+        if (self.pieWheel) {
+            [self.pieWheel fireSliceAtIndex:idx];
+            self.pieWheel.highlightedIndex = -1;
+        } else if (idx >= 0 && idx < (NSInteger)self.menuChildren.count) {
+            ZOButton *c = self.menuChildren[idx];
+            if (c.shapeFillLayer) c.shapeFillLayer.fillColor = c.normalFill.CGColor;
+            else c.backgroundColor = c.normalFill;
+            if (c.toggleMode) { c.toggledOn = !c.toggledOn; [c emitActionDown:c.toggledOn]; [c refreshAppearance]; }
+            else {
+                [c emitActionDown:YES];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.09 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [c emitActionDown:NO]; });
+            }
+        }
+        self.holdHoverIndex = -1;
+        self.down = NO;
+        [self setMenuOpen:NO animated:YES];
+        return;
+    }
+    if (self.toggleMode && self.kind != 7) return;
+    self.down = NO;
+    if (self.parentMenu && self.parentMenu.menuAutoClose) [self.parentMenu setMenuOpen:NO animated:YES];
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
+    if (self.kind == 7 && [self.menuTrigger isEqualToString:@"hold"]) {
+        self.holdHoverIndex = -1;
+        if (self.pieWheel) self.pieWheel.highlightedIndex = -1;
+        for (ZOButton *c in self.menuChildren) {
+            if (c.shapeFillLayer) c.shapeFillLayer.fillColor = c.normalFill.CGColor;
+            else c.backgroundColor = c.normalFill;
+        }
+        self.down = NO;
+        [self setMenuOpen:NO animated:YES];
+        return;
+    }
+    if (self.toggleMode && self.kind != 7) return;
+    self.down = NO;
+}
 @end
 
 @interface ZOJoystick : UIView
@@ -316,12 +936,32 @@ static void push_cursor(double x, double y) { Ev e = {.type = EV_CURSOR, .x = x,
 - (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self reset]; }
 @end
 
+// Virtual gamepad stick: moves a GLFW joystick stick (code 0 = left axes 0/1, 1 = right axes 2/3) instead of pressing keys.
+@interface ZOVStick : ZOJoystick
+@property (nonatomic) int axisBase;
+@end
+@implementation ZOVStick
+- (void)update:(UITouch *)t {
+    CGFloat r = self.bounds.size.width / 2; CGPoint c = CGPointMake(r, r), p = [t locationInView:self];
+    CGFloat dx = p.x - c.x, dy = p.y - c.y, len = hypot(dx, dy);
+    if (len > r) { dx *= r / len; dy *= r / len; }
+    [CATransaction begin]; [CATransaction setDisableActions:YES]; self.thumb.position = CGPointMake(c.x + dx, c.y + dy); [CATransaction commit];
+    vpad_axis(self.axisBase, dx / r); vpad_axis(self.axisBase + 1, dy / r);        // GLFW: +Y is down, as on screen
+}
+- (void)reset {
+    vpad_axis(self.axisBase, 0); vpad_axis(self.axisBase + 1, 0);
+    CGFloat r = self.bounds.size.width / 2;
+    [CATransaction begin]; [CATransaction setDisableActions:YES]; self.thumb.position = CGPointMake(r, r); [CATransaction commit];
+}
+@end
+
 // Aiming stick: while it is pushed past a small dead zone it holds the right mouse button (the game's aim stance) and puts the cursor around the
 // player, in the pushed direction, so the character turns and aims that way. Pair it with ATK for firing. Letting go releases the aim.
 @interface ZOAimStick : UIView
 @property (nonatomic, strong) CAShapeLayer *thumb;
 @property (nonatomic) CGPoint norm;
 @property (nonatomic) BOOL aiming;
+@property (nonatomic, strong) NSTimer *autoTimer;      // "Aim Stick Attack: Auto": attacks over and over while the stick is pushed
 @end
 @implementation ZOAimStick
 - (instancetype)initWithFrame:(CGRect)f {
@@ -345,14 +985,28 @@ static void push_cursor(double x, double y) { Ev e = {.type = EV_CURSOR, .x = x,
     [CATransaction begin]; [CATransaction setDisableActions:YES]; self.thumb.position = CGPointMake(r + dx, r + dy); [CATransaction commit];
     GLFWiOSView *gv = (GLFWiOSView *)self.superview;
     if (len > r * 0.25) {
-        if (!self.aiming) { self.aiming = YES; push_mouse(1, GLFW_PRESS); }
+        if (!self.aiming) {
+            self.aiming = YES; aim_hold(YES);
+            if ([NSUserDefaults.standardUserDefaults integerForKey:@"zom.aimAttackMode"] == 2) { __weak ZOAimStick *w = self; self.autoTimer = auto_attack_start(^BOOL{ return w.aiming; }); }
+        }
         CGFloat reach = MIN(gv.bounds.size.width, gv.bounds.size.height) * 0.42;       // how far from the player the cursor goes at full push
         CGPoint c = CGPointMake(gv.bounds.size.width / 2, gv.bounds.size.height / 2);   // the game keeps the player at the centre of the screen
         [gv moveCursorTo:CGPointMake(c.x + dx / r * reach, c.y + dy / r * reach)];
-    } else if (self.aiming) { self.aiming = NO; push_mouse(1, GLFW_RELEASE); }
+    } else if (self.aiming) [self stopAiming];
+}
+// Letting go releases the aim. With "Aim Stick Attack: On Release" the stance is kept for a moment and one attack is fired first (the cursor stays where
+// the stick put it, so the swing goes that way). "Auto" attacks all the while the stick is pushed instead (see update:).
+- (void)stopAiming {
+    self.aiming = NO;
+    [self.autoTimer invalidate]; self.autoTimer = nil;
+    if ([NSUserDefaults.standardUserDefaults integerForKey:@"zom.aimAttackMode"] != 1) { aim_hold(NO); return; }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        click_left(0.10);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.16 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ aim_hold(NO); });
+    });
 }
 - (void)reset {
-    if (self.aiming) { self.aiming = NO; push_mouse(1, GLFW_RELEASE); }
+    if (self.aiming) [self stopAiming];
     CGFloat r = self.bounds.size.width / 2;
     [CATransaction begin]; [CATransaction setDisableActions:YES]; self.thumb.position = CGPointMake(r, r); [CATransaction commit];
 }
@@ -392,9 +1046,15 @@ static void push_cursor(double x, double y) { Ev e = {.type = EV_CURSOR, .x = x,
 static void frame_rate_hint_start(void) {
     static CADisplayLink *link; static ZOFrameRateHint *target;
     if (link) return;
+    NSInteger rr = [NSUserDefaults.standardUserDefaults integerForKey:@"zom.refreshRate"];     // 0: 60 Hz (default), 1: up to 120 Hz
+    if (rr != 1) {
+        // Without a ProMotion display link, the system stays in 60 Hz mode even with CADisableMinimumFrameDurationOnPhone set.
+        glfwi_log("frame rate hint: 60 Hz (ProMotion hint off)");
+        return;
+    }
     target = [ZOFrameRateHint new];
     link = [CADisplayLink displayLinkWithTarget:target selector:@selector(tick:)];
-    link.preferredFrameRateRange = CAFrameRateRangeMake(80, 120, 120);
+    link.preferredFrameRateRange = CAFrameRateRangeMake(60, 120, 120);
     [link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     glfwi_log("frame rate hint: requesting up to 120 Hz (max display %ld Hz)", (long)UIScreen.mainScreen.maximumFramesPerSecond);
 }
@@ -418,6 +1078,8 @@ static void frame_rate_hint_start(void) {
     });
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
+    if (!self.touchStarts) self.touchStarts = [NSMapTable weakToStrongObjectsMapTable];
+    for (UITouch *f in ts) [self.touchStarts setObject:@(f.timestamp) forKey:f];
     if (self.pointerTouch) return;
     UITouch *t = ts.anyObject;
     if (t.type == UITouchTypeIndirectPointer) return;      // physical mouse/trackpad clicks arrive through GCMouse instead
@@ -432,11 +1094,21 @@ static void frame_rate_hint_start(void) {
         s.holding = YES; [s moveCursorTo:s.startPt]; push_mouse(0, GLFW_PRESS);
     });
 }
+// Cursor speed for the on-screen pad (trackpad) mode: the launcher's "Mouse Sensitivity" (zom.mouseSens, 1.0 = one point of cursor per point of finger).
+static CGFloat touch_sensitivity(void) {
+    static CGFloat v; static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        double d = [NSUserDefaults.standardUserDefaults doubleForKey:@"zom.mouseSens"];
+        v = d > 0 ? MAX(0.2, MIN(4.0, d)) : 1.0;
+        glfwi_log("touch mouse sensitivity %.2f", v);
+    });
+    return v;
+}
 - (void)touchesMoved:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e {
     if (!self.pointerTouch || ![ts containsObject:self.pointerTouch]) return;
     CGPoint p = [self.pointerTouch locationInView:self];
     if (hypot(p.x - self.startPt.x, p.y - self.startPt.y) > 10) self.moved = YES;
-    if (self.trackpad) { CGFloat k = 1.0; [self moveCursorTo:CGPointMake(self.cursorPt.x + (p.x - self.lastPt.x) * k, self.cursorPt.y + (p.y - self.lastPt.y) * k)]; }
+    if (self.trackpad) { CGFloat k = touch_sensitivity(); [self moveCursorTo:CGPointMake(self.cursorPt.x + (p.x - self.lastPt.x) * k, self.cursorPt.y + (p.y - self.lastPt.y) * k)]; }
     else [self moveCursorTo:p];
     self.lastPt = p;
 }
@@ -452,8 +1124,8 @@ static void frame_rate_hint_start(void) {
         [self clickAfter:0.09 hold:0.14 button:0];
     }
 }
-- (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self finishPointer:ts.anyObject cancelled:NO]; }
-- (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { [self finishPointer:ts.anyObject cancelled:YES]; }
+- (void)touchesEnded:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { for (UITouch *f in ts) [self.touchStarts removeObjectForKey:f]; [self finishPointer:ts.anyObject cancelled:NO]; }
+- (void)touchesCancelled:(NSSet<UITouch *> *)ts withEvent:(UIEvent *)e { for (UITouch *f in ts) [self.touchStarts removeObjectForKey:f]; [self finishPointer:ts.anyObject cancelled:YES]; }
 - (void)twoFingerTap:(UITapGestureRecognizer *)g { if (g.state == UIGestureRecognizerStateRecognized) [self clickAfter:0.0 hold:0.14 button:1]; }
 - (void)toggleMode {
     self.trackpad = !self.trackpad;
@@ -494,7 +1166,10 @@ static void frame_rate_hint_start(void) {
 - (void)updateControlVisibility {
     [self updateCursorVisibility];
     BOOL away = self.padConnected || kbm_connected();       // a controller, or a physical keyboard together with a mouse
-    for (UIView *v in self.controls) v.hidden = self.controlsHidden || away;
+    for (UIView *v in self.controls) {
+        v.hidden = self.controlsHidden || away;
+        if (v.hidden && [v isKindOfClass:ZOButton.class] && ((ZOButton *)v).kind == 7) [(ZOButton *)v setMenuOpen:NO animated:NO];
+    }
     self.hideButton.hidden = away; self.modeButton.hidden = away;
 }
 - (void)setPadConnected:(BOOL)on { if (_padConnected == on) return; _padConnected = on; [self updateControlVisibility]; glfwi_log("controller %s: on-screen controls %s", on ? "connected" : "disconnected", on ? "hidden" : "shown"); }
@@ -515,14 +1190,42 @@ static void frame_rate_hint_start(void) {
 - (void)pressesEnded:(NSSet<UIPress *> *)p withEvent:(UIPressesEvent *)e { [self press:p action:GLFW_RELEASE]; }
 - (void)pressesCancelled:(NSSet<UIPress *> *)p withEvent:(UIPressesEvent *)e { [self press:p action:GLFW_RELEASE]; }
 
+static void zo_apply_stick_style(UIView *v, CAShapeLayer *thumb, NSDictionary *st, BOOL isAim) {
+    if (![st isKindOfClass:NSDictionary.class]) return;
+    UIColor *fc = zo_color_hex(st[@"fill"], nil);
+    UIColor *bc = zo_color_hex(st[@"border"], nil);
+    UIColor *tc = zo_color_hex(st[@"textColor"], nil);
+    if (fc && !isAim) v.backgroundColor = fc;
+    if (bc && !isAim) v.layer.borderColor = bc.CGColor;
+    if ([st[@"borderWidth"] respondsToSelector:@selector(doubleValue)]) v.layer.borderWidth = MAX(0, MIN(8, [st[@"borderWidth"] doubleValue]));
+    if (tc && !isAim) thumb.fillColor = [tc colorWithAlphaComponent:0.55].CGColor;
+}
+
+static void zo_apply_behavior(ZOButton *b, NSDictionary *beh) {
+    if (![beh isKindOfClass:NSDictionary.class]) return;
+    if ([beh[@"toggle"] respondsToSelector:@selector(boolValue)]) b.toggleMode = [beh[@"toggle"] boolValue];
+    if ([beh[@"repeatMs"] respondsToSelector:@selector(integerValue)]) b.repeatMs = MAX(30, MIN(2000, [beh[@"repeatMs"] integerValue]));
+    if ([beh[@"codes"] isKindOfClass:NSArray.class]) {
+        NSMutableArray<NSNumber *> *arr = [NSMutableArray array];
+        for (id n in (NSArray *)beh[@"codes"]) if ([n respondsToSelector:@selector(intValue)]) [arr addObject:@([n intValue])];
+        if (arr.count > 0) b.chordCodes = arr;
+    }
+    if ([beh[@"swipeUp"] isKindOfClass:NSDictionary.class]) b.swipeUp = beh[@"swipeUp"];
+    if ([beh[@"swipeDown"] isKindOfClass:NSDictionary.class]) b.swipeDown = beh[@"swipeDown"];
+    if ([beh[@"swipeLeft"] isKindOfClass:NSDictionary.class]) b.swipeLeft = beh[@"swipeLeft"];
+    if ([beh[@"swipeRight"] isKindOfClass:NSDictionary.class]) b.swipeRight = beh[@"swipeRight"];
+}
+
 // ---- layout of the overlay
 // Builds the controls from the layout saved by the launcher's touch editor (UserDefaults "zom.touchLayout", JSON). NO = none saved.
 - (BOOL)installSavedLayout {
-    NSString *json = [NSUserDefaults.standardUserDefaults stringForKey:@"zom.touchLayout"];
+    BOOL vpad = [NSUserDefaults.standardUserDefaults boolForKey:@"zom.virtualPad"];       // virtual gamepad: its own layout
+    NSString *json = [NSUserDefaults.standardUserDefaults stringForKey:vpad ? @"zom.padLayout" : @"zom.touchLayout"];
     NSDictionary *lay = json.length ? [NSJSONSerialization JSONObjectWithData:[json dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil] : nil;
     NSArray *items = [lay isKindOfClass:NSDictionary.class] ? lay[@"items"] : nil;
     if (![items isKindOfClass:NSArray.class] || items.count == 0) return NO;
     CGFloat alpha = [lay[@"opacity"] respondsToSelector:@selector(doubleValue)] ? MAX(0.2, MIN(1.0, [lay[@"opacity"] doubleValue])) : 1.0;
+    NSDictionary *theme = [lay[@"theme"] isKindOfClass:NSDictionary.class] ? lay[@"theme"] : nil;
     int tag = 30;
     for (NSDictionary *it in items) {
         if (![it isKindOfClass:NSDictionary.class]) continue;
@@ -532,18 +1235,57 @@ static void frame_rate_hint_start(void) {
         if (norm.x == 0 && norm.y == 0) norm = CGPointMake(0.5, 0.5);
         NSString *label = [it[@"label"] isKindOfClass:NSString.class] ? it[@"label"] : @"";
         int code = [it[@"code"] intValue];
+        NSDictionary *st = zo_merge_style(theme, it[@"style"]);
         if ([kind isEqualToString:@"aimstick"]) {
             ZOAimStick *a = [[ZOAimStick alloc] initWithFrame:CGRectMake(0, 0, size, size)]; a.tag = tag++; a.norm = norm; a.alpha = alpha;
+            zo_apply_stick_style(a, a.thumb, st, YES);
             [self addSubview:a]; [self.controls addObject:a]; continue;
+        }
+        if ([kind isEqualToString:@"padstick"]) {
+            ZOVStick *j = [[ZOVStick alloc] initWithFrame:CGRectMake(0, 0, size, size)]; j.tag = tag++; j.norm = norm; j.alpha = alpha; j.axisBase = code ? 2 : 0;
+            zo_apply_stick_style(j, j.thumb, st, NO);
+            [self addSubview:j]; [self.controls addObject:j]; continue;
         }
         if ([kind isEqualToString:@"stick"]) {
             ZOJoystick *j = [[ZOJoystick alloc] initWithFrame:CGRectMake(0, 0, size, size)]; j.tag = tag++; j.norm = norm; j.alpha = alpha;
+            zo_apply_stick_style(j, j.thumb, st, NO);
             [self addSubview:j]; [self.controls addObject:j]; continue;
         }
-        int k = [kind isEqualToString:@"key"] ? 0 : [kind isEqualToString:@"mouse"] ? 1 : [kind isEqualToString:@"keyboard"] ? 2 : [kind isEqualToString:@"hide"] ? 3 : [kind isEqualToString:@"mode"] ? 4 : -1;
+        int k = [kind isEqualToString:@"key"] ? 0 : [kind isEqualToString:@"mouse"] ? 1 : [kind isEqualToString:@"keyboard"] ? 2 : [kind isEqualToString:@"hide"] ? 3 : [kind isEqualToString:@"mode"] ? 4 : [kind isEqualToString:@"padbtn"] ? 5 : [kind isEqualToString:@"padtrig"] ? 6 : [kind isEqualToString:@"radial"] ? 7 : [kind isEqualToString:@"scroll"] ? 8 : -1;
         if (k < 0) continue;
-        ZOButton *b = [ZOButton buttonWithTitle:label kind:k code:code size:size]; b.norm = norm; b.alpha = alpha; b.tag = tag++;
+        ZOButton *b = [ZOButton buttonWithTitle:label kind:k code:code size:size style:st]; b.norm = norm; b.alpha = alpha; b.baseAlpha = alpha; b.tag = tag++;
+        zo_apply_behavior(b, it[@"behavior"]);
         [self addSubview:b];
+        if (k == 7) {
+            NSDictionary *mc = [it[@"menu"] isKindOfClass:NSDictionary.class] ? it[@"menu"] : nil;
+            if ([mc[@"layout"] isKindOfClass:NSString.class]) b.menuLayout = [mc[@"layout"] lowercaseString];
+            if ([mc[@"trigger"] isKindOfClass:NSString.class]) b.menuTrigger = [mc[@"trigger"] lowercaseString];
+            if ([mc[@"radius"] respondsToSelector:@selector(doubleValue)]) b.menuRadius = MAX(40, MIN(220, [mc[@"radius"] doubleValue]));
+            if ([mc[@"innerRadius"] respondsToSelector:@selector(doubleValue)]) b.menuInnerRadius = MAX(12, MIN(140, [mc[@"innerRadius"] doubleValue]));
+            if ([mc[@"startAngle"] respondsToSelector:@selector(doubleValue)]) b.menuStartAngle = [mc[@"startAngle"] doubleValue];
+            if ([mc[@"sweepAngle"] respondsToSelector:@selector(doubleValue)]) b.menuSweepAngle = [mc[@"sweepAngle"] doubleValue];
+            if ([mc[@"columns"] respondsToSelector:@selector(integerValue)]) b.menuColumns = MAX(1, MIN(6, [mc[@"columns"] integerValue]));
+            if ([mc[@"gap"] respondsToSelector:@selector(doubleValue)]) b.menuGap = MAX(0, MIN(40, [mc[@"gap"] doubleValue]));
+            if ([mc[@"autoClose"] respondsToSelector:@selector(boolValue)]) b.menuAutoClose = [mc[@"autoClose"] boolValue];
+            NSArray *kids = [it[@"children"] isKindOfClass:NSArray.class] ? it[@"children"] : nil;
+            b.menuChildren = [NSMutableArray array];
+            for (NSDictionary *ch in kids) {
+                if (![ch isKindOfClass:NSDictionary.class]) continue;
+                NSString *ck = ch[@"kind"]; if (![ck isKindOfClass:NSString.class]) continue;
+                int childKind = [ck isEqualToString:@"key"] ? 0 : [ck isEqualToString:@"mouse"] ? 1 : [ck isEqualToString:@"padbtn"] ? 5 : [ck isEqualToString:@"padtrig"] ? 6 : [ck isEqualToString:@"scroll"] ? 8 : -1;
+                if (childKind < 0) continue;
+                CGFloat cs = [ch[@"size"] doubleValue]; if (cs < 24) cs = 48;
+                NSString *cl = [ch[@"label"] isKindOfClass:NSString.class] ? ch[@"label"] : @"";
+                int cc = [ch[@"code"] intValue];
+                NSDictionary *cst = zo_merge_style(theme, ch[@"style"]);
+                ZOButton *cb = [ZOButton buttonWithTitle:cl kind:childKind code:cc size:cs style:cst];
+                zo_apply_behavior(cb, ch[@"behavior"]);
+                cb.parentMenu = b;
+                cb.hidden = YES; cb.alpha = alpha; cb.baseAlpha = alpha; cb.tag = 0;
+                [self addSubview:cb];
+                [b.menuChildren addObject:cb];
+            }
+        }
         if (k == 3) { self.hideButton = b; b.tag = 19; }
         else if (k == 4) { self.modeButton = b; b.tag = 20; }
         else [self.controls addObject:b];
@@ -557,14 +1299,23 @@ static void frame_rate_hint_start(void) {
 // button must not count, or holding the stick with one thumb and a button with the other reads as a zoom gesture.
 - (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
     for (UIView *v = touch.view; v && v != self; v = v.superview)
-        if ([v isKindOfClass:ZOButton.class] || [v isKindOfClass:ZOJoystick.class] || [v isKindOfClass:ZOAimStick.class]) return NO;
+        if ([v isKindOfClass:ZOButton.class] || [v isKindOfClass:ZOPieWheel.class] || [v isKindOfClass:ZOJoystick.class] || [v isKindOfClass:ZOAimStick.class]) return NO;
     return YES;
+}
+// The two-finger scroll (the game's zoom) only starts when two fingers on empty screen landed together, so a finger that is already moving the
+// cursor plus a second one that touches down later (or rests) does not zoom. "Two-Finger Zoom" in Controls turns it off completely.
+- (BOOL)gestureRecognizerShouldBegin:(UIGestureRecognizer *)g {
+    if (g != self.scrollPan) return YES;
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    if ([ud objectForKey:@"zom.twoFingerZoom"] && ![ud boolForKey:@"zom.twoFingerZoom"]) return NO;
+    NSArray<NSNumber *> *t = self.touchStarts.objectEnumerator.allObjects;
+    return t.count == 2 && fabs(t[0].doubleValue - t[1].doubleValue) < 0.3;
 }
 - (void)installControls {
     self.multipleTouchEnabled = YES;
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(scrolled:)];
     pan.minimumNumberOfTouches = 2; pan.maximumNumberOfTouches = 2; pan.cancelsTouchesInView = YES;
-    pan.delegate = self;
+    pan.delegate = self; self.scrollPan = pan;
     [self addGestureRecognizer:pan];
     UITapGestureRecognizer *two = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(twoFingerTap:)];
     two.delegate = self;
@@ -578,6 +1329,7 @@ static void frame_rate_hint_start(void) {
     [self.layer addSublayer:self.cursorLayer];
     [self moveCursorTo:CGPointMake(self.bounds.size.width / 2, self.bounds.size.height / 2)];
     self.controls = [NSMutableArray array];
+    pads_init(); vpad_refresh();
     if ([self installSavedLayout]) { _padConnected = pad_any_connected(); [self updateControlVisibility]; [self setNeedsLayout]; return; }
     ZOJoystick *js = [[ZOJoystick alloc] initWithFrame:CGRectMake(0, 0, 130, 130)]; js.tag = 1; [self addSubview:js]; [self.controls addObject:js];
     struct { const char *t; int kind, code; int tag; } defs[] = {
@@ -602,8 +1354,9 @@ static void frame_rate_hint_start(void) {
         CGPoint np = CGPointZero;
         if ([v isKindOfClass:ZOButton.class]) np = ((ZOButton *)v).norm; else if ([v isKindOfClass:ZOJoystick.class]) np = ((ZOJoystick *)v).norm; else if ([v isKindOfClass:ZOAimStick.class]) np = ((ZOAimStick *)v).norm;
         if (np.x != 0 || np.y != 0) {      // saved layout
-            CGFloat hw = v.bounds.size.width / 2;
-            v.center = CGPointMake(MIN(MAX(np.x * W, hw), W - hw), MIN(MAX(np.y * H, hw), H - hw));
+            CGFloat hw = v.bounds.size.width / 2, hh = v.bounds.size.height / 2;
+            v.center = CGPointMake(MIN(MAX(np.x * W, hw), W - hw), MIN(MAX(np.y * H, hh), H - hh));
+            if ([v isKindOfClass:ZOButton.class] && ((ZOButton *)v).kind == 7 && ((ZOButton *)v).menuOpen) [(ZOButton *)v layoutMenuInView:self];
             continue;
         }
         switch (v.tag) {
@@ -648,7 +1401,8 @@ GLFW_API int glfwInit(void) {
     if (g_initialized) return 1;
     // gl4es's load-time constructor probes the GPU with its own temporary EGL context on the shared display and then
     // tears the display down. Load it now, before we create our display/context, so that probe cannot destroy ours.
-    gl4es_handle();
+    load_egl();
+    if (!g_zink) gl4es_handle();
     mach_timebase_info(&g_tb); g_t0 = mach_absolute_time();
     pads_init();
     mouse_init();
@@ -758,6 +1512,7 @@ GLFW_API GLFWwindow *glfwCreateWindow(int width, int height, const char *title, 
         ml.contentsScale = g_ptrScale;
         ml.drawableSize = CGSizeMake(lw, lh);
         ml.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        if (g_zink) { ml.device = MTLCreateSystemDefaultDevice(); ml.framebufferOnly = NO; }
         frame_rate_hint_start();
         ml.opaque = YES;
         UIView *root = uw.rootViewController.view ?: uw;
@@ -772,6 +1527,23 @@ GLFW_API GLFWwindow *glfwCreateWindow(int width, int height, const char *title, 
     });
     if (!ok) { set_error(0x10008, "no UIWindow available"); free(w); return NULL; }
 
+    if (!g_dpy && g_zink) {
+        g_dpy = egl.GetDisplay(NULL);
+        EGLint maj, min;
+        if (!egl.Initialize(g_dpy, &maj, &min)) { set_error(0x10008, "eglInitialize failed (Zink)"); return NULL; }
+        egl.BindAPI(0x30A2 /* EGL_OPENGL_API */);
+        EGLint cfgAttr[] = {0x3033, 1 /* PBUFFER */, 0x3040, 8 /* OPENGL_BIT */, 0x3024, 8, 0x3023, 8, 0x3022, 8, 0x3021, 8, 0x3025, 24, 0x3026, 8, 0x3038};
+        EGLint n = 0;
+        if (!egl.ChooseConfig(g_dpy, cfgAttr, &g_cfg, 1, &n) || n < 1) {
+            glfwi_log("Zink: no pbuffer config with depth 24 / stencil 8, retrying without");
+            EGLint a2[] = {0x3033, 1, 0x3040, 8, 0x3038};
+            if (!egl.ChooseConfig(g_dpy, a2, &g_cfg, 1, &n) || n < 1) { set_error(0x10008, "eglChooseConfig failed (Zink)"); return NULL; }
+        }
+        EGLint ctxAttr[] = {0x3098, 4, 0x30FB, 5, 0x30FD, 2 /* COMPATIBILITY */, 0x3038};
+        g_ctx = egl.CreateContext(g_dpy, g_cfg, EGL_NO_CONTEXT, ctxAttr);
+        if (!g_ctx) { glfwi_log("Zink: 4.5 compatibility context refused (0x%x), trying a default context", egl.GetError()); EGLint c2[] = {0x3038}; g_ctx = egl.CreateContext(g_dpy, g_cfg, EGL_NO_CONTEXT, c2); }
+        if (!g_ctx) { set_error(0x10008, "eglCreateContext failed (Zink)"); return NULL; }
+    }
     if (!g_dpy) {
         g_dpy = egl.GetDisplay(NULL);
         EGLint maj, min;
@@ -789,6 +1561,12 @@ GLFW_API GLFWwindow *glfwCreateWindow(int width, int height, const char *title, 
         g_ctx = egl.CreateContext(g_dpy, g_cfg, EGL_NO_CONTEXT, ctxAttr);
         if (!g_ctx) { ctxAttr[1] = 2; g_ctx = egl.CreateContext(g_dpy, g_cfg, EGL_NO_CONTEXT, ctxAttr); }
         if (!g_ctx) { set_error(0x10008, "eglCreateContext failed"); return NULL; }
+    }
+    if (g_zink) {
+        EGLint pa[] = {0x3057, w->fbWidth, 0x3056, w->fbHeight, 0x3038};
+        w->surface = egl.CreatePbufferSurface(g_dpy, g_cfg, pa);
+        if (!w->surface) { glfwi_log("eglCreatePbufferSurface failed: 0x%x", egl.GetError()); set_error(0x10008, "eglCreatePbufferSurface failed"); return NULL; }
+        g_window = w; glfwi_log("window created (Zink pbuffer %dx%d)", w->fbWidth, w->fbHeight); return w;
     }
     w->surface = egl.CreateWindowSurface(g_dpy, g_cfg, w->layer, NULL);
     if (!w->surface) { glfwi_log("eglCreateWindowSurface failed: 0x%x", egl.GetError()); set_error(0x10008, "eglCreateWindowSurface failed"); return NULL; }
@@ -1003,15 +1781,32 @@ static NSMutableArray *g_pads;                 // slot -> GCController or NSNull
 static pthread_mutex_t g_padMutex = PTHREAD_MUTEX_INITIALIZER;
 static int g_padsReady;
 
+static id const kVirtualPad = @"zom.virtualpad";          // sentinel in g_pads for the on-screen gamepad (a literal, so one object)
+#define IS_VPAD(c) ((id)(c) == kVirtualPad)
 static int pad_slot_of(GCController *c) { for (NSUInteger i = 0; i < g_pads.count; i++) if (g_pads[i] == c) return (int)i; return -1; }
 static BOOL pad_any_connected(void) {
     BOOL any = NO;
     pthread_mutex_lock(&g_padMutex);
-    for (NSUInteger i = 0; i < g_pads.count; i++) if (g_pads[i] != (id)NSNull.null) { any = YES; break; }
+    for (NSUInteger i = 0; i < g_pads.count; i++) if (g_pads[i] != (id)NSNull.null && !IS_VPAD(g_pads[i])) { any = YES; break; }      // real controllers only
     pthread_mutex_unlock(&g_padMutex);
     return any;
 }
+// The on-screen gamepad shows up as a joystick while the setting is on and no real controller is connected, and goes away when one is plugged in.
+static void vpad_set_present(BOOL want) {
+    int slot = -1; BOOL changed = NO;
+    pthread_mutex_lock(&g_padMutex);
+    if (!g_pads) { pthread_mutex_unlock(&g_padMutex); return; }
+    for (NSUInteger i = 0; i < g_pads.count; i++) if (IS_VPAD(g_pads[i])) slot = (int)i;
+    if (want && slot < 0) { for (NSUInteger i = 0; i <= GLFW_JOYSTICK_LAST; i++) if (g_pads[i] == (id)NSNull.null) { g_pads[i] = kVirtualPad; slot = (int)i; changed = YES; break; } }
+    else if (!want && slot >= 0) { g_pads[slot] = NSNull.null; changed = YES; }
+    pthread_mutex_unlock(&g_padMutex);
+    if (!changed) return;
+    glfwi_log("virtual gamepad %s: slot %d", want ? "connected" : "disconnected", slot);
+    Ev e = {.type = EV_JOY, .a = slot, .b = want ? 0x00040001 : 0x00040002}; push_event(e);
+}
+static void vpad_refresh(void) { vpad_set_present([NSUserDefaults.standardUserDefaults boolForKey:@"zom.virtualPad"] && !pad_any_connected()); }
 static void pad_connected(GCController *c) {
+    vpad_set_present(NO);
     pthread_mutex_lock(&g_padMutex);
     int slot = pad_slot_of(c);
     if (slot < 0) { for (NSUInteger i = 0; i <= GLFW_JOYSTICK_LAST; i++) if (g_pads[i] == (id)NSNull.null) { g_pads[i] = c; slot = (int)i; break; } }
@@ -1030,6 +1825,7 @@ static void pad_disconnected(GCController *c) {
     dispatch_async(dispatch_get_main_queue(), ^{ [mouse_view() setPadConnected:pad_any_connected()]; });
     glfwi_log("controller disconnected: slot %d", slot);
     Ev e = {.type = EV_JOY, .a = slot, .b = 0x00040002 /* GLFW_DISCONNECTED */}; push_event(e);
+    vpad_refresh();
 }
 static void pads_init(void) {
     if (g_padsReady) return; g_padsReady = 1;
@@ -1040,6 +1836,7 @@ static void pads_init(void) {
         [NSNotificationCenter.defaultCenter addObserverForName:GCControllerDidDisconnectNotification object:nil queue:nil usingBlock:^(NSNotification *n) { pad_disconnected(n.object); }];
         for (GCController *c in GCController.controllers) pad_connected(c);        // picks up anything that appeared meanwhile
     });
+    vpad_refresh();
 }
 static GCController *pad_for(int jid) {
     if (jid < 0 || jid > GLFW_JOYSTICK_LAST || !g_pads) return nil;
@@ -1049,6 +1846,7 @@ static GCController *pad_for(int jid) {
 static void pad_read(GCController *c, unsigned char buttons[15], float axes[6]) {
     memset(buttons, 0, 15); for (int i = 0; i < 6; i++) axes[i] = 0;
     axes[4] = axes[5] = -1.0f;                                                    // triggers rest at -1 in GLFW
+    if (IS_VPAD(c)) { memcpy(buttons, g_vpadBtn, 15); memcpy(axes, g_vpadAx, sizeof g_vpadAx); return; }
     GCExtendedGamepad *g = c.extendedGamepad; if (!g) return;
     buttons[0] = g.buttonA.pressed; buttons[1] = g.buttonB.pressed; buttons[2] = g.buttonX.pressed; buttons[3] = g.buttonY.pressed;
     buttons[4] = g.leftShoulder.pressed; buttons[5] = g.rightShoulder.pressed;
@@ -1081,21 +1879,21 @@ GLFW_API const unsigned char *glfwGetJoystickHats(int j, int *c) {
 }
 GLFW_API const char *glfwGetJoystickName(int j) {
     GCController *p = pad_for(j); if (!p) return NULL;
-    strlcpy(g_padName[j], (p.vendorName ?: @"Game Controller").UTF8String, sizeof g_padName[j]); return g_padName[j];
+    strlcpy(g_padName[j], (IS_VPAD(p) ? @"Virtual Gamepad" : (p.vendorName ?: @"Game Controller")).UTF8String, sizeof g_padName[j]); return g_padName[j];
 }
 GLFW_API const char *glfwGetJoystickGUID(int j) {
     GCController *p = pad_for(j); if (!p) return NULL;
-    NSUInteger h = [(p.vendorName ?: @"Game Controller") hash];
+    NSUInteger h = [(IS_VPAD(p) ? @"Virtual Gamepad" : (p.vendorName ?: @"Game Controller")) hash];
     snprintf(g_padGuid[j], sizeof g_padGuid[j], "030000%02x%08lx0000%04x0000000000", 0x5e, (unsigned long)h & 0xffffffffUL, (unsigned)(j & 0xffff));
     g_padGuid[j][32] = 0; return g_padGuid[j];
 }
 GLFW_API void glfwSetJoystickUserPointer(int j, void *p) {}
 GLFW_API void *glfwGetJoystickUserPointer(int j) { return NULL; }
-GLFW_API int glfwJoystickIsGamepad(int j) { GCController *p = pad_for(j); return p && p.extendedGamepad != nil; }
+GLFW_API int glfwJoystickIsGamepad(int j) { GCController *p = pad_for(j); return p && (IS_VPAD(p) || p.extendedGamepad != nil); }
 GLFW_API int glfwUpdateGamepadMappings(const char *s) { return 1; }
 GLFW_API const char *glfwGetGamepadName(int j) { return glfwJoystickIsGamepad(j) ? glfwGetJoystickName(j) : NULL; }
 GLFW_API int glfwGetGamepadState(int j, GLFWgamepadstate *st) {
-    GCController *p = pad_for(j); if (!p || !p.extendedGamepad) return 0;
+    GCController *p = pad_for(j); if (!p || (!IS_VPAD(p) && !p.extendedGamepad)) return 0;
     pad_read(p, st->buttons, st->axes);
     if (input_log_enabled()) { static int n; static unsigned char last[15]; if (memcmp(last, st->buttons, 15) != 0 && n++ < 40) { memcpy(last, st->buttons, 15); glfwi_log("gamepad %d buttons changed: A%d B%d X%d Y%d LB%d RB%d start%d | LX=%.2f LY=%.2f", j, st->buttons[0], st->buttons[1], st->buttons[2], st->buttons[3], st->buttons[4], st->buttons[5], st->buttons[7], st->axes[0], st->axes[1]); } }
     return 1;
@@ -1118,6 +1916,140 @@ static void log_gl4es_images(const char *when) {
 // ---------------------------------------------------------------- context ---
 static pthread_t g_owner; static int g_hasOwner;
 static void thread_label(char *out, size_t n) { char nm[64] = ""; pthread_getname_np(pthread_self(), nm, sizeof nm); snprintf(out, n, "%p/%s", (void *)pthread_self(), nm); }
+
+
+// ---------------------------------------------------------------- Zink backend ---
+// Called after the first successful eglMakeCurrent: bind libGLzink's trampolines to Mesa's functions and log what we got.
+static void zink_after_current(void) {
+    static int done; if (done) return; done = 1;
+    char path[1100]; snprintf(path, sizeof path, "%s/libGLzink.dylib", g_zinkDir);
+    void *h = dlopen(path, RTLD_NOW | RTLD_NOLOAD); if (!h) h = dlopen(path, RTLD_NOW | RTLD_GLOBAL);
+    int (*resolve)(void *(*)(const char *)) = h ? dlsym(h, "zinkgl_resolve") : NULL;
+    if (resolve) glfwi_log("libGLzink: %d GL entry points bound to Mesa", resolve(egl.GetProcAddress)); else glfwi_log("libGLzink not found: %s", dlerror());
+    const unsigned char *(*gs)(unsigned) = egl.GetProcAddress("glGetString");
+    { void (*gi)(unsigned, int *) = egl.GetProcAddress("glGetIntegerv");
+      if (gi) { int v[8] = {0}; gi(0x8872, &v[0]); gi(0x8B4D, &v[1]); gi(0x8B4C, &v[2]); gi(0x8B4A, &v[3]); gi(0x90DD, &v[4]); gi(0x8C2B, &v[5]); gi(0x8DFD, &v[6]);
+        glfwi_log("limits: fragment texture units %d, combined %d, vertex %d, vertex uniform components %d, max SSBO bindings(%d) buffer texture size %d, uniform vectors %d", v[0], v[1], v[2], v[3], v[4], v[5], v[6]); } }
+    if (g_zinkLog) {
+        void (*gi)(unsigned, int *) = egl.GetProcAddress("glGetIntegerv"); const unsigned char *(*gsi)(unsigned, unsigned) = egl.GetProcAddress("glGetStringi");
+        static const struct { unsigned e; const char *n; } L[] = {{0x0D33, "MAX_TEXTURE_SIZE"}, {0x8073, "MAX_3D_TEXTURE_SIZE"}, {0x88FF, "MAX_ARRAY_TEXTURE_LAYERS"}, {0x8D57, "MAX_SAMPLES"}, {0x8824, "MAX_DRAW_BUFFERS"},
+            {0x8CDF, "MAX_COLOR_ATTACHMENTS"}, {0x8A2B, "MAX_VERTEX_UNIFORM_BLOCKS"}, {0x8A2D, "MAX_FRAGMENT_UNIFORM_BLOCKS"}, {0x8A30, "MAX_UNIFORM_BLOCK_SIZE"}, {0x90DE, "MAX_SHADER_STORAGE_BLOCK_SIZE"},
+            {0x8869, "MAX_VERTEX_ATTRIBS"}, {0x90EB, "MAX_COMPUTE_WORK_GROUP_INVOCATIONS"}, {0x8E7D, "MAX_PATCH_VERTICES"}, {0x8F39, "MAX_VERTEX_ATTRIB_BINDINGS"}, {0x8C29, "MAX_GEOMETRY_TEXTURE_IMAGE_UNITS"}};
+        if (gi) for (unsigned i = 0; i < sizeof L / sizeof L[0]; i++) { int v = -1; gi(L[i].e, &v); glfwi_log("zink limit %s = %d", L[i].n, v); }
+        if (gi && gsi) { int n = 0; gi(0x821D, &n); glfwi_log("zink: %d GL extensions", n); }
+    }
+    if (gs) glfwi_log("GL_VENDOR=%s GL_RENDERER=%s GL_VERSION=%s GLSL=%s", gs(0x1F00), gs(0x1F01), gs(0x1F02), gs(0x8B8C));
+}
+
+typedef void (*glfn)(void);
+static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec / 1e9; }
+static void zink_present(GLFWwindow *w) {
+    @autoreleasepool {
+        static id<MTLCommandQueue> q; static id<MTLBuffer> bufs[3]; static dispatch_semaphore_t sem; static int bw, bh, idx; static unsigned flipFbo, flipRb; static int logged;
+        static unsigned pbos[3]; static void *fences[3]; static int pboSlot, usePbo;
+        static void (*glGetIntegerv)(unsigned, int *); static void (*glBindFramebuffer)(unsigned, unsigned); static void (*glGenFramebuffers)(int, unsigned *); static void (*glGenRenderbuffers)(int, unsigned *);
+        static void (*glBindRenderbuffer)(unsigned, unsigned); static void (*glRenderbufferStorage)(unsigned, unsigned, int, int); static void (*glFramebufferRenderbuffer)(unsigned, unsigned, unsigned, unsigned);
+        static void (*glBlitFramebuffer)(int, int, int, int, int, int, int, int, unsigned, unsigned); static void (*glReadPixels)(int, int, int, int, unsigned, unsigned, void *);
+        static void (*glBindBuffer)(unsigned, unsigned); static void (*glGenBuffers)(int, unsigned *); static void (*glBufferData)(unsigned, ptrdiff_t, const void *, unsigned);
+        static void *(*glMapBufferRange)(unsigned, ptrdiff_t, ptrdiff_t, unsigned); static unsigned char (*glUnmapBuffer)(unsigned);
+        static void *(*glFenceSync)(unsigned, unsigned); static unsigned (*glClientWaitSync)(void *, unsigned, uint64_t); static void (*glDeleteSync)(void *); static void (*glFlush)(void);
+        static unsigned char (*glIsEnabled)(unsigned); static void (*glDisable)(unsigned); static void (*glEnable)(unsigned);
+        CAMetalLayer *ml = (__bridge CAMetalLayer *)w->layer;
+        int W = w->fbWidth, H = w->fbHeight;
+        if (!glBlitFramebuffer) {
+            *(void **)&glGetIntegerv = egl.GetProcAddress("glGetIntegerv"); *(void **)&glBindFramebuffer = egl.GetProcAddress("glBindFramebuffer");
+            *(void **)&glGenFramebuffers = egl.GetProcAddress("glGenFramebuffers"); *(void **)&glGenRenderbuffers = egl.GetProcAddress("glGenRenderbuffers");
+            *(void **)&glBindRenderbuffer = egl.GetProcAddress("glBindRenderbuffer"); *(void **)&glRenderbufferStorage = egl.GetProcAddress("glRenderbufferStorage");
+            *(void **)&glFramebufferRenderbuffer = egl.GetProcAddress("glFramebufferRenderbuffer"); *(void **)&glBlitFramebuffer = egl.GetProcAddress("glBlitFramebuffer");
+            *(void **)&glReadPixels = egl.GetProcAddress("glReadPixels"); *(void **)&glBindBuffer = egl.GetProcAddress("glBindBuffer");
+            *(void **)&glGenBuffers = egl.GetProcAddress("glGenBuffers"); *(void **)&glBufferData = egl.GetProcAddress("glBufferData");
+            *(void **)&glMapBufferRange = egl.GetProcAddress("glMapBufferRange"); *(void **)&glUnmapBuffer = egl.GetProcAddress("glUnmapBuffer");
+            *(void **)&glFenceSync = egl.GetProcAddress("glFenceSync"); *(void **)&glClientWaitSync = egl.GetProcAddress("glClientWaitSync");
+            *(void **)&glDeleteSync = egl.GetProcAddress("glDeleteSync"); *(void **)&glFlush = egl.GetProcAddress("glFlush");
+            *(void **)&glIsEnabled = egl.GetProcAddress("glIsEnabled"); *(void **)&glDisable = egl.GetProcAddress("glDisable"); *(void **)&glEnable = egl.GetProcAddress("glEnable");
+            if (!glBlitFramebuffer || !glReadPixels) { glfwi_log("zink_present: GL entry points missing"); return; }
+            usePbo = glGenBuffers && glBufferData && glMapBufferRange && glUnmapBuffer && glFenceSync && glClientWaitSync && glDeleteSync && glFlush;
+            q = [ml.device newCommandQueue]; sem = dispatch_semaphore_create(3);
+        }
+        if (bw != W || bh != H) {
+            NSUInteger bytes = (NSUInteger)W * H * 4;
+            for (int i = 0; i < 3; i++) bufs[i] = [ml.device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
+            bw = W; bh = H;
+            int rb0 = 0, fb0 = 0, pbo0 = 0; glGetIntegerv(0x8CA7, &rb0); glGetIntegerv(0x8CA6, &fb0); glGetIntegerv(0x88ED, &pbo0);
+            if (!flipFbo) { glGenFramebuffers(1, &flipFbo); glGenRenderbuffers(1, &flipRb); }
+            glBindRenderbuffer(0x8D41, flipRb); glRenderbufferStorage(0x8D41, 0x8058 /* RGBA8 */, W, H);
+            glBindFramebuffer(0x8D40, flipFbo); glFramebufferRenderbuffer(0x8D40, 0x8CE0, 0x8D41, flipRb);
+            if (usePbo) {
+                if (!pbos[0]) glGenBuffers(3, pbos);
+                for (int i = 0; i < 3; i++) {
+                    if (fences[i]) { glDeleteSync(fences[i]); fences[i] = NULL; }
+                    glBindBuffer(0x88EB, pbos[i]); glBufferData(0x88EB, (ptrdiff_t)bytes, NULL, 0x88E1 /* GL_STREAM_READ */);
+                }
+                glBindBuffer(0x88EB, pbo0);
+            }
+            glBindRenderbuffer(0x8D41, rb0); glBindFramebuffer(0x8D40, fb0);
+            glfwi_log("zink_present: %dx%d, 3 shared buffers + flip target (%s)", W, H, usePbo ? "async PBO" : "sync readback");
+        }
+        static double tSum[4]; static int tN; static double tLast; double ta = now_s();
+        // keep the game's GL state intact: framebuffer, pack buffer and scissor are restored below
+        int rfb = 0, dfb = 0, pbo = 0; glGetIntegerv(0x8CAA, &rfb); glGetIntegerv(0x8CA6, &dfb); glGetIntegerv(0x88ED, &pbo);
+        unsigned char scissor = glIsEnabled(0x0C11); if (scissor) glDisable(0x0C11);
+        glBindFramebuffer(0x8CA8, 0); glBindFramebuffer(0x8CA9, flipFbo);
+        glBlitFramebuffer(0, 0, W, H, 0, H, W, 0, 0x4000, 0x2600);          // GL's origin is bottom-left; flip while copying
+        glBindFramebuffer(0x8CA8, flipFbo);
+        double tb = now_s(), tc = tb, td = tb;
+        id<MTLBuffer> presentBuf = nil;
+        if (usePbo) {
+            // Queue async DMA for the current frame, then present the previous frame (overlapping CPU of frame N with GPU of frame N-1).
+            glBindBuffer(0x88EB, pbos[pboSlot]);
+            glReadPixels(0, 0, W, H, 0x80E1 /* BGRA */, 0x1401, NULL);
+            if (fences[pboSlot]) { glDeleteSync(fences[pboSlot]); fences[pboSlot] = NULL; }
+            fences[pboSlot] = glFenceSync(0x9117 /* GL_SYNC_GPU_COMMANDS_COMPLETE */, 0);
+            glFlush();
+            int prev = (pboSlot + 2) % 3;
+            pboSlot = (pboSlot + 1) % 3;
+            if (fences[prev]) {
+                glClientWaitSync(fences[prev], 0x00000001 /* GL_SYNC_FLUSH_COMMANDS_BIT */, 1000000000ULL);
+                glDeleteSync(fences[prev]); fences[prev] = NULL;
+                tc = now_s();
+                glBindBuffer(0x88EB, pbos[prev]);
+                void *mapped = glMapBufferRange(0x88EB, 0, (ptrdiff_t)W * H * 4, 0x0001 /* GL_MAP_READ_BIT */);
+                if (mapped) {
+                    dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
+                    presentBuf = bufs[idx]; idx = (idx + 1) % 3;
+                    memcpy(presentBuf.contents, mapped, (size_t)W * H * 4);
+                    glUnmapBuffer(0x88EB);
+                }
+                td = now_s();
+            }
+        } else {
+            if (pbo) glBindBuffer(0x88EB, 0);
+            dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER); tc = now_s();
+            presentBuf = bufs[idx]; idx = (idx + 1) % 3;
+            glReadPixels(0, 0, W, H, 0x80E1 /* BGRA */, 0x1401, presentBuf.contents);
+            td = now_s();
+        }
+        glBindFramebuffer(0x8CA8, rfb); glBindFramebuffer(0x8CA9, dfb);
+        glBindBuffer(0x88EB, pbo);
+        if (scissor) glEnable(0x0C11);
+        if (!presentBuf) return;
+        id<CAMetalDrawable> dr = [ml nextDrawable];
+        if (!dr) { dispatch_semaphore_signal(sem); return; }
+        id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+        [be copyFromBuffer:presentBuf sourceOffset:0 sourceBytesPerRow:(NSUInteger)W * 4 sourceBytesPerImage:(NSUInteger)W * H * 4 sourceSize:MTLSizeMake(W, H, 1)
+                 toTexture:dr.texture destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        static int refreshRate = -1;
+        if (refreshRate < 0) refreshRate = (int)[NSUserDefaults.standardUserDefaults integerForKey:@"zom.refreshRate"];
+        [be endEncoding];
+        if (refreshRate == 0) [cb presentDrawable:dr afterMinimumDuration:1.0 / 60.0];
+        else [cb presentDrawable:dr];
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { dispatch_semaphore_signal(sem); }];
+        [cb commit];
+        { double te = now_s(); tSum[0] += tb - ta; tSum[1] += tc - tb; tSum[2] += td - tc; tSum[3] += te - td; tN++;
+          if (te - tLast > 5.0) { if (g_zinkLog && tLast > 0 && tN) glfwi_log("zink_present: %d frames in %.1f s (%.1f fps): blit queue %.1f ms, %s %.1f ms, %s %.1f ms, drawable+copy %.1f ms per frame", tN, te - tLast, tN / (te - tLast), tSum[0] * 1e3 / tN, usePbo ? "prev fence" : "wait for a free buffer", tSum[1] * 1e3 / tN, usePbo ? "map+memcpy" : "readback (GPU sync)", tSum[2] * 1e3 / tN, tSum[3] * 1e3 / tN); tLast = te; tN = 0; memset(tSum, 0, sizeof tSum); } }
+        if (!logged) { logged = 1; glfwi_log("zink_present: first frame presented"); }
+    }
+}
 
 GLFW_API void glfwMakeContextCurrent(GLFWwindow *w) {
     char me[96]; thread_label(me, sizeof me);
@@ -1145,7 +2077,7 @@ GLFW_API void glfwMakeContextCurrent(GLFWwindow *w) {
     g_owner = pthread_self(); g_hasOwner = 1;
     glfwi_log("context made current on %s", me);
     g_current = w;
-    prime_gl4es();
+    if (g_zink) zink_after_current(); else prime_gl4es();
 }
 GLFW_API GLFWwindow *glfwGetCurrentContext(void) { return g_current; }
 static void maybe_screenshot(GLFWwindow *w) {
@@ -1195,7 +2127,8 @@ extern void *objc_autoreleasePoolPush(void); extern void objc_autoreleasePoolPop
 GLFW_API void glfwSwapBuffers(GLFWwindow *w) {
     static int n; static __thread void *pool; static int usePool = -1;
     if (n++ == 0) { log_gl4es_images("first swap"); const char *e = getenv("ZOMIOS_FRAMEPOOL"); usePool = e && atoi(e) > 0; glfwi_log("per-frame autorelease pool %s", usePool ? "on" : "off"); }
-    maybe_screenshot(w); if (w) egl.SwapBuffers(g_dpy, w->surface);
+    if (g_zink) { if (w) zink_present(w); }
+    else { maybe_screenshot(w); if (w) egl.SwapBuffers(g_dpy, w->surface); }
     if (usePool > 0) { if (pool) objc_autoreleasePoolPop(pool); pool = objc_autoreleasePoolPush(); }
 }
 GLFW_API void glfwSwapInterval(int i) { if (egl.SwapInterval) egl.SwapInterval(g_dpy, i); }
@@ -1215,6 +2148,7 @@ static void *gl4es_handle(void) {
 }
 
 GLFW_API void *glfwGetProcAddress(const char *name) {
+    if (g_zink) return egl.GetProcAddress ? egl.GetProcAddress(name) : NULL;
     void *h = gl4es_handle();
     void *p = h ? dlsym(h, name) : NULL;
     const char *src = "gl4es";

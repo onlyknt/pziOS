@@ -17,6 +17,6 @@ pziOS uses the following projects. None of their binaries are committed here (Me
 | StikDebug | Only an optional external tool for the manual JIT script; not included or linked | https://github.com/StikDebug/StikDebug | AGPL-3.0 |
 | GetMoreRam | Reference for the increased-memory-limit entitlement | https://github.com/hugeBlack/GetMoreRam | see repository |
 
-The release IPA also contains iOS-converted copies of the native libraries of Project Zomboid Build 42.21 (including FMOD by Firelight Technologies), which belong to their respective owners.
+The release IPA also contains iOS-converted copies of the native libraries of Project Zomboid Build 42.22.2 (including FMOD by Firelight Technologies), which belong to their respective owners.
 
 Project Zomboid is a trademark and work of The Indie Stone. pziOS is not affiliated with or endorsed by them and contains no game content.

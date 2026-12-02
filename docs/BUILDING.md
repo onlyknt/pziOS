@@ -7,7 +7,7 @@ Steps marked *(reconstructed)* were written from the maintainer's working notes 
 
 - Mac with Xcode (iOS 27 SDK used so far), `xcodegen`, `lipo`, `vtool`, `install_name_tool`.
 - An iPhone or iPad with Developer Mode on. TXM devices (A17/M4 and newer) need the debugger-based JIT path.
-- The game: Project Zomboid Build 42.21 for Mac (any copy of `Project Zomboid.app`).
+- The game: Project Zomboid Build 42.22.2 for Mac (any copy of `Project Zomboid.app`).
 
 ## 1. The JVM (OpenJDK 25 for iOS)
 
