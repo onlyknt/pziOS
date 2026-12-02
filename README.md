@@ -22,10 +22,6 @@ included or downloaded.
 > any app store. You need to own Project Zomboid. Project Zomboid is a work of The Indie Stone;
 > this project is not affiliated with or endorsed by them.
 
-> [!WARNING]
-> **Beta (0.9.0).** Tested on an iPhone 16 Pro Max (A18 Pro, iOS 27) and an iPad Pro 11-inch
-> 2nd generation (A12Z, iPadOS 26.6.2). Everything else is untested. Expect rough edges.
-
 ## How it works
 
 | Component | What it does |
@@ -63,14 +59,13 @@ step exists.
 - **iPad Air M1 or later.**
 - **iPad Mini A17 Pro or later.**
 - **iPad A16 or later.** 
-- Devices outside these bounds may run with **Increased Memory Limit** but results may vary.
 
 ## Requirements
 
 - Supported iPhone or iPad on **iOS or iPadOS 17 or later** with **Developer Mode** turned on
   (Settings, Privacy & Security, Developer Mode).
 - **Project Zomboid Build 42.21** for Mac. You need the game; pziOS only needs a copy of its files.
-- About **5 GB** of free space for the game, plus about 250 MB for the app.
+- About **10 GB** of free space for the game, plus about 250 MB for the app.
 - **JIT**, set up in the app: either the built-in method (a pairing file for your device and a
   loopback VPN such as LocalDevVPN) or the included script in StikDebug,this can also be acquired by idevice\_pair.
 - An **Apple ID** to sideload the app. A free account works, but its signing expires after 7 days,
@@ -79,10 +74,10 @@ step exists.
 
 ## Installing
 
-1. Download **`pziOS-<version>-b42.21.ipa`** from the [latest release](https://github.com/OWNER/REPO/releases/latest)
+1. Download **`The Latest iPA`** from the [latest release](https://github.com/OWNER/REPO/releases/latest)
    and sideload it with your own Apple ID.
 2. On your Mac, **prepare the game files** (below), then AirDrop the zip to your device.
-3. Open pziOS and follow the **Setup guide**: choose the zip, then set up JIT.
+3. Open pziOS and follow the **Setup guide**: choose the zip, then set up JIT or use AOT.
 4. Press **Play**. The first start takes a while: the game loads and textures are compressed and cached.
 
 ### Prepare the game files
@@ -124,8 +119,6 @@ If you do not use the built-in JIT, set **JIT Mode** to **Manual** in pziOS and 
 
 ## If something goes wrong
 
-- **Black screen after Play**: make sure you installed the IPA that includes the game's libraries,
-  and that JIT is on.
 - **The game does not start or the app closes**: Settings, **Developer Tools**, Tools tab, then
   reset the launch arguments and try again.
 - **Import fails**: the source has to be fully downloaded (not an iCloud placeholder) and there
