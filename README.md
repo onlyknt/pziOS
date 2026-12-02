@@ -10,12 +10,14 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL3-yellow?style=for-the-badge&labelColor=111111" alt="GPL3 licence"></a>
   &nbsp;
   <img src="https://img.shields.io/badge/iOS-17%2B-blue?style=for-the-badge&labelColor=111111" alt="iOS 26 or later">
+  &nbsp;
+  <a href="https://buymeacoffee.com/iknt"><img src="https://img.shields.io/badge/Buy%20Me%20a%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black&labelColor=111111" alt="Buy Me a Coffee"></a>
 </p>
 
 pziOS runs Project Zomboid (Build 42) on an iPhone or iPad. It is a launcher
-plus the runtime the game needs: a Java virtual machine built for iOS, an OpenGL-to-Metal graphics
-stack, and audio and input layers. It runs **your own copy** of the game; no game assets are
-included or downloaded.
+plus the runtime the game needs: a Java virtual machine built for iOS (OpenJDK 25 with JIT or
+GraalVM Native AOT), an OpenGL-to-Metal graphics stack, and audio and input layers. It runs
+**your own copy** of the game; no game assets are included or downloaded.
 
 > [!NOTE]
 > **Free and non-commercial.** pziOS is not for sale, not for profit, and not for distribution on
@@ -27,8 +29,9 @@ included or downloaded.
 | Component | What it does |
 |---|---|
 | **pziOS launcher** (SwiftUI) | Imports your game, sets options, starts everything. |
-| **JVM** **[OpenJDK 25](https://github.com/openjdk/jdk)** | Runs the game's Java code natively on iOS. |
-| **JIT** ([StikJIT](https://github.com/StikDebug/StikJIT)) | Attaches a debugger so iOS permits JIT. |
+| **JVM** **[OpenJDK 25](https://github.com/openjdk/jdk)** | Runs the game's Java code natively on iOS (JIT mode). |
+| **Native AOT** ([GraalVM Native Image](https://www.graalvm.org/)) | Precompiles the game's Java code into native ARM64 (`libzomboid_aot.dylib`) so no JIT is needed. |
+| **JIT** ([StikJIT](https://github.com/StikDebug/StikJIT)) | Attaches a debugger so iOS permits JIT (OpenJDK mode only). |
 | **[MetalANGLE](https://github.com/kakashidinho/metalangle)** | Translates OpenGL ES calls into Apple's Metal. |
 | **[gl4es](https://github.com/ptitSeb/gl4es)** | Turns desktop OpenGL 2 into OpenGL ES. |
 | **GL shim** (`native/glshim`) | Routes LWJGL's GL calls and fixes shaders. |
@@ -38,8 +41,10 @@ included or downloaded.
 | **EGL proxy** (`native/eglproxy`) | Bridges gl4es and MetalANGLE's EGL calls. |
 | **Library converter** (`scripts/`) | Converts the game's Mac libraries for iOS. |
 
-iOS only lets an app run freshly compiled code while a debugger is attached, which is why the JIT
-step exists.
+In **OpenJDK 25 (JIT)** mode, iOS only lets an app run freshly compiled code while a debugger is
+attached, which is why the JIT step exists. **Native AOT** mode runs precompiled machine code
+directly, so no debugger, pairing file, or JIT is required (requires an ARMv8.4+ device; Java
+`.jar` mods are not supported in AOT mode).
 
 ## Features
 
@@ -47,15 +52,15 @@ step exists.
 - **Controls**: editable touch layout with an aim stick, game controllers, keyboard and mouse. On-screen controls hide when a controller or keyboard and mouse are connected.
 - **Display**: render resolution presets, UI margins sized to your screen (Auto, or set your own),
   up to 120 Hz, iPad layouts.
-- **Performance options**: memory limit tiers chosen from what iOS lets the app use, garbage
+- **Runtime & performance options**: switch between **OpenJDK 25 (JIT)** and **Native AOT** (no JIT required), memory limit tiers chosen from what iOS lets the app use, garbage
   collector choices (Parallel, pzGC, SGC, pzSGC), JIT compiler choices, ASTC texture compression
   with a disk cache.
-- **Setup guide** that imports the game and walks through JIT.
+- **Setup guide** that imports the game and walks through JIT or AOT.
 
 ## Supported Devices
 
 - **iPhone 12 Pro/iPhone 13 Pro or later.**
-- **iPad Pro A12z or later.**
+- **iPad Pro A12z or later** (A12Z uses OpenJDK JIT mode; Native AOT requires ARMv8.4+ / M1 or later).
 - **iPad Air M1 or later.**
 - **iPad Mini A17 Pro or later.**
 - **iPad A16 or later.** 
@@ -66,8 +71,8 @@ step exists.
   (Settings, Privacy & Security, Developer Mode).
 - **Project Zomboid Build 42.21** for Mac. You need the game; pziOS only needs a copy of its files.
 - About **10 GB** of free space for the game, plus about 250 MB for the app.
-- **JIT**, set up in the app: either the built-in method (a pairing file for your device and a
-  loopback VPN such as LocalDevVPN) or the included script in StikDebug,this can also be acquired by idevice\_pair.
+- **JIT** (only required for **OpenJDK 25 (JIT)** mode; **Native AOT** runs without JIT), set up in the app: either the built-in method (a pairing file for your device and a
+  loopback VPN such as LocalDevVPN) or the included script in StikDebug, this can also be acquired by `idevice_pair`.
 - An **Apple ID** to sideload the app. A free account works, but its signing expires after 7 days,
   so the app has to be re-signed weekly. Your game files and saves are kept.
 - A sideloading tool: Sideloadly, AltStore, Impactor or Xcode.
@@ -133,9 +138,10 @@ which order (the JRE, gl4es, MetalANGLE, StikJIT, our native libraries, then the
 [`docs/DISTRIBUTION.md`](docs/DISTRIBUTION.md) describes the IPAs and what must stay out of them.
 
 ```sh
-native/build-natives.sh      # our native libraries
-scripts/make-ipa.sh          # an IPA without the game's libraries
-scripts/build-release.sh "/path/to/Project Zomboid.app"   # both IPAs
+native/build-natives.sh                                    # our native libraries
+scripts/aot/build-aot.sh build "/path/to/Project Zomboid.app"  # optional Native AOT binary (libzomboid_aot.dylib)
+scripts/make-ipa.sh                                        # an IPA without the game's libraries
+scripts/build-release.sh "/path/to/Project Zomboid.app"    # both IPAs
 ```
 
 **Your own identity**: bundle id, team id and display name come from
@@ -153,7 +159,7 @@ which git ignores). For an IPA, edit `release.config` in the repository root.
 | `native/fmodhal/` | Lets the game's macOS FMOD libraries run on iOS |
 | `native/astc/` | C wrapper around ARM's astc-encoder |
 | `patches/` | Patches for the iOS OpenJDK build |
-| `scripts/` | Library conversion, IPA building and signing, the manual JIT script |
+| `scripts/` | Library conversion, IPA building and signing, the manual JIT script, and AOT build scripts (`scripts/aot/`) |
 | `docs/` | Build, distribution, game file and JIT guides |
 | `licenses/` | Licence texts of the components we ship |
 
